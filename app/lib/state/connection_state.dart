@@ -10,16 +10,12 @@ import '../remote/network_watch.dart';
 import '../remote/relay/relay_backend.dart';
 import '../remote/ssh/ssh_link.dart';
 import '../remote/ssh/ssh_transport.dart';
-import '../runtime/runtime_bridge.dart';
 import '../runtime/container_paths.dart';
 import 'workspaces_state.dart';
-import '../runtime/runtime_state.dart';
 import '../usage/usage_stats.dart';
 import 'hosts_state.dart';
 import 'permission_default_repair.dart';
-import 'provider_backend.dart';
-import 'provider_keys.dart';
-import 'settings_state.dart';
+import 'remote_endpoint.dart';
 
 /// A connected DSH host: the on-device engine, an SSH host or a relay device.
 class HostConnection {
@@ -35,7 +31,7 @@ class HostConnection {
 
   final DshClient client;
 
-  /// A fixed label (tests); null builds it from [kind] and [name].
+  /// A fixed label; null builds it from [kind] and [name].
   final String? _label;
 
   /// The host's own name (SSH / relay); null for 本机 or when not known.
@@ -62,7 +58,8 @@ final localClientConnectorProvider = Provider<LocalClientConnector>(
           DshClient.connect(baseUri: baseUri, token: token, backgroundLists: true, startMux: false),
 );
 
-/// Connects to the local `dsh web` once the native runtime reports it running.
+/// Connects to the DSH Host of [remoteEndpointProvider] once it has a token.
+/// The Host is another machine; this app only draws its native UI.
 class LocalConnectionController extends AsyncNotifier<HostConnection?> {
   @override
   Future<HostConnection?> build() async {
@@ -84,14 +81,11 @@ class LocalConnectionController extends AsyncNotifier<HostConnection?> {
       }
     });
     r.onDispose(() => unawaited(kicks.cancel()));
-    final endpoint = r.watch(
-      localRuntimeProvider.select((s) {
-        final st = s.status;
-        return st.phase == RuntimePhase.running ? (st.baseUrl, st.token) : (null, null);
-      }),
-    );
-    final (baseUrl, token) = endpoint;
-    if (baseUrl == null || token == null) return null;
+    final endpoint = r.watch(remoteEndpointProvider);
+    final token = endpoint.token;
+    // No saved token yet: nothing to log in with, and the person may still be
+    // pasting one.
+    if (token == null || token.isEmpty) return null;
 
     if (ContainerPaths.enabled) {
       final paths = await ContainerPaths.refresh();
@@ -102,7 +96,7 @@ class LocalConnectionController extends AsyncNotifier<HostConnection?> {
       if (!r.mounted) return null;
     }
 
-    final client = await r.read(localClientConnectorProvider)(baseUri: Uri.parse(baseUrl), token: token);
+    final client = await r.read(localClientConnectorProvider)(baseUri: endpoint.baseUri, token: token);
     if (!r.mounted) {
       await client.close();
       return null;
@@ -125,45 +119,22 @@ class LocalConnectionController extends AsyncNotifier<HostConnection?> {
       ),
     );
 
-    // Keep DSH's own credential store in sync with the key saved in the app.
-    r.listen(settingsProvider.select((s) => s.apiKey), (prev, next) {
-      if (next == prev) return;
-      if (next.isNotEmpty) {
-        unawaited(_pushKey(client, next));
-      } else if (prev != null && prev.isNotEmpty) {
-        unawaited(client.clearProviderKey().catchError((_) {}));
-      }
-    });
-    final apiKey = r.read(settingsProvider).apiKey;
-    if (apiKey.isNotEmpty) await _pushKey(client, apiKey);
     if (!r.mounted) return null;
     if (readyFailure case final failure?) Error.throwWithStackTrace(failure.$1, failure.$2);
-    final connection = HostConnection(client: client, isLocal: true);
+    // Another machine, not 本机: the host list still calls this slot local, so
+    // the label is fixed here instead of built from the kind.
+    final connection = HostConnection(client: client, _label: appL10n.commonRemoteHost, isLocal: false);
     // HTTP is usable now; keep build pending so ready failures retain Riverpod's retry policy.
     state = AsyncData(connection);
     await ready;
     if (!r.mounted) return null;
-    // Custom providers' keys kept on the phone go back in where the engine
-    // lost them; never awaited (the catalog refreshes when they land).
-    unawaited(
-      healProviderKeys(
-        ClientProviderBackend(client, isLocal: true, hostLabel: appL10n.commonThisPhone),
-        r.read(providerKeyVaultProvider),
-      ).catchError((_) => const <String>[]),
-    );
+    // Another machine holds its own provider keys: the vault on this phone is
+    // never pushed into it.
     // An Auto default an older app saved keeps DSH's permission presets from
     // starting; it comes out once, with a restart.
     unawaited(clearAutoDefaultPreset(r.container));
 
     return connection;
-  }
-
-  Future<void> _pushKey(DshClient client, String key) async {
-    try {
-      await client.setProviderKey(key);
-    } catch (_) {
-      // Rejected when the launch environment already provides the key; harmless.
-    }
   }
 }
 

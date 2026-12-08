@@ -3,7 +3,6 @@
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../diagnostics/diagnostics_channel.dart';
 import 'runtime_bridge.dart';
 
 extension RuntimeMissing on RuntimeStatus {
@@ -58,16 +57,6 @@ class LocalFootprint {
   static int round(int mb) => ((mb + 25) ~/ 50) * 50;
 }
 
-/// Read once per launch from the diagnostics channel (no native side in
-/// tests or off Android: every figure null).
-final localFootprintProvider = FutureProvider<LocalFootprint>((ref) async {
-  final info = await ref.watch(diagnosticsChannelProvider).info();
-  int? whole(Object? v) => v is num && v >= 0 ? v.round() : null;
-  final unpacked = info.manifest['uncompressedBytes'];
-  final memory = whole(info.device['memoryMb']);
-  return LocalFootprint(
-    totalMemoryMb: memory == 0 ? null : memory,
-    freeStorageMb: whole(info.device['freeStorageMb']),
-    unpackedMb: unpacked is num && unpacked > 0 ? (unpacked / (1024 * 1024)).round() : null,
-  );
-});
+/// Nothing to measure: this build has no on-device runtime, so every figure
+/// stays unknown (null) and only a remote host can be set up.
+final localFootprintProvider = FutureProvider<LocalFootprint>((ref) async => const LocalFootprint());

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -13,6 +15,7 @@ import 'launch/launch_state.dart';
 import 'links/page_links.dart' show registerPageLink, tavernPageLink;
 import 'runtime/local_paths.dart';
 import 'state/locale_state.dart';
+import 'state/remote_endpoint.dart';
 import 'ui/common/third_party_licenses.dart';
 import 'ui/fx/metal/metal_shader.dart';
 import 'ui/fx/waves/distortion_wave.dart';
@@ -26,6 +29,12 @@ Future<void> _startApp() async {
   if (!frameProbeEnabled) SteadyFrameBinding();
   WidgetsFlutterBinding.ensureInitialized();
   appErrorCapture.install();
+  // The remote DSH Host's certificate is signed by the desktop plugin's private
+  // CA, which no platform trust store knows. `DshClient.connect` takes no
+  // HttpClient and `DshConnection` opens its own, but every `HttpClient()`
+  // resolves its SecurityContext through `HttpOverrides.current`, so the extra
+  // anchor has to be installed here, before anything connects.
+  HttpOverrides.global = _RemoteDshHttpOverrides();
   // The first frame is already in the chosen language (设置 → 语言), and is the launch
   // window's own picture (启动画面, lib/launch/launch_state.dart).
   await Future.wait([AppLanguageController.load(), LaunchController.begin(), LocalPaths.load()]);
@@ -69,4 +78,19 @@ void _scheduleDeferredWarmup() {
 
     launch.addListener(onLaunch);
   });
+}
+
+/// Trusts [remoteDshCaPem] in every `HttpClient` the app opens.
+class _RemoteDshHttpOverrides extends HttpOverrides {
+  _RemoteDshHttpOverrides() : _security = _trusted();
+
+  final SecurityContext _security;
+
+  /// The platform roots plus the endpoint's CA: the Host is self-signed, while
+  /// the app's other HTTPS traffic (relay, community) keeps its usual roots.
+  static SecurityContext _trusted() =>
+      SecurityContext(withTrustedRoots: true)..setTrustedCertificatesBytes(utf8.encode(remoteDshCaPem));
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) => super.createHttpClient(_security);
 }
