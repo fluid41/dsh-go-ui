@@ -44,16 +44,25 @@ class HostConnection {
   final String? workingDirectory;
 }
 
-typedef LocalClientConnector = Future<DshClient> Function({required Uri baseUri, required String token});
+typedef LocalClientConnector = Future<DshClient> Function({required Uri baseUri, String? token});
 
 /// [DshClient.connect]; tests swap it to decide when a connect finishes.
 final localClientConnectorProvider = Provider<LocalClientConnector>(
-  (ref) =>
-      ({required baseUri, required token}) =>
-          DshClient.connect(baseUri: baseUri, token: token, backgroundLists: true, startMux: false),
+  (ref) => ({required baseUri, token}) => _dial(baseUri, token),
 );
 
-/// Connects to the DSH Host of [remoteEndpointProvider] once it has a token.
+/// Dials [baseUri], logging in first when the pasted line carried a token.
+///
+/// A Host that needs no sign-in answers unauthenticated requests, so a token
+/// is a property of the pasted line, not a requirement of this app.
+Future<DshClient> _dial(Uri baseUri, String? token) {
+  if (token == null || token.isEmpty) {
+    return Future.value(DshClient(DshConnection(baseUri), backgroundLists: true));
+  }
+  return DshClient.connect(baseUri: baseUri, token: token, backgroundLists: true, startMux: false);
+}
+
+/// Connects to the DSH Host of [remoteEndpointProvider] once it has an address.
 /// The Host is another machine; this app only draws its native UI.
 class LocalConnectionController extends AsyncNotifier<HostConnection?> {
   @override
@@ -78,9 +87,8 @@ class LocalConnectionController extends AsyncNotifier<HostConnection?> {
     r.onDispose(() => unawaited(kicks.cancel()));
     final endpoint = r.watch(remoteEndpointProvider);
     final token = endpoint.token;
-    // No saved token yet: nothing to log in with, and the person may still be
-    // pasting one.
-    if (token == null || token.isEmpty) return null;
+    // No address yet: nothing to dial, and the person is still pasting one.
+    if (!endpoint.hasBaseUri) return null;
 
     if (ContainerPaths.enabled) {
       final paths = await ContainerPaths.refresh();

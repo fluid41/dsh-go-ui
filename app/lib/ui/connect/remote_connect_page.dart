@@ -1,9 +1,8 @@
-// 连接远程主机:这个裁剪版只画外部 DSH Web 的原生 UI,连哪台机器、用什么令牌
-// 登录都由人在这里粘贴(桌面端给出的 `https://host:port/?token=…`,只粘 token
-// 也行,地址沿用默认的 remoteDshDefaultUrl)。
+// 连接远程主机:这个裁剪版只画外部 DSH Web 的原生 UI,连哪台机器由人在这里
+// 粘贴(`https://host:port/`,桌面端给的链接带 `?token=` 时一起用上,不带也能连)。
 //
-// 启动门(ui/shell/root_gate.dart)在没有令牌时显示这一页;`save()` 让
-// remoteEndpointProvider 有了令牌,启动门自己换成 ModeHome,所以这一页保存
+// 启动门(ui/shell/root_gate.dart)在还没有地址时显示这一页;`save()` 让
+// remoteEndpointProvider 有了地址,启动门自己换成 ModeHome,所以这一页保存
 // 成功后不跳转 —— 它只是被替换掉。
 
 import 'dart:async';
@@ -24,19 +23,17 @@ import '../theme/theme.dart';
 // 用中文字面量;对得上的 common* key(粘贴、没能保存)照旧从 l10n 取。
 
 const _title = '连接远程主机';
-const _message = '还没有远程主机的登录令牌。';
-const _hint = '粘贴桌面端给出的链接；只粘 token 也行';
+const _message = '填桌面端 DSH Web 的地址。';
+const _hint = '粘贴桌面端给出的链接，形如 https://host:port/';
 const _connectLabel = '连接';
-const _defaultLabel = '默认';
 const _currentLabel = '当前';
-const _tokenStaysLocal = '令牌只保存在这台手机上，由系统加密';
-const _noTokenHint = '这段里没有 token，请粘整段链接或单独粘 token';
+const _tokenStaysLocal = '地址和令牌只保存在这台手机上，由系统加密';
 const _savedNote = '已保存，正在连接…';
 
-/// 全屏的「连接远程主机」:一栏地址/令牌输入、默认地址和已保存地址、连接按钮。
+/// 全屏的「连接远程主机」:一栏地址输入、已保存的地址、连接按钮。
 ///
 /// 骨架用 first-run 页面的 [OnboardingScaffold](背景、安全区、440dp 阅读栏、
-/// 键盘弹出时可滚动),没有令牌时它就是 App 的第一个页面。
+/// 键盘弹出时可滚动),还没有地址时它就是 App 的第一个页面。
 class RemoteConnectPage extends ConsumerStatefulWidget {
   const RemoteConnectPage({super.key});
 
@@ -105,15 +102,12 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
       _notice = null;
     });
     final saved = await ref.read(remoteEndpointProvider.notifier).save(input);
-    // 成功时令牌已经出现,启动门正把这一页换成首页(mounted 已为 false)。
+    // 成功时地址已经出现,启动门正把这一页换成首页(mounted 已为 false)。
     if (!mounted) return;
-    // 只粘了一个地址:地址记下了,可没有令牌就还连不上,得说一声。
     final String? notice;
-    final isError = !saved || !ref.read(remoteEndpointProvider).hasToken;
+    final isError = !saved;
     if (!saved) {
       notice = context.l10n.commonSaveFailedRetry;
-    } else if (!ref.read(remoteEndpointProvider).hasToken) {
-      notice = _noTokenHint;
     } else {
       // 从设置里推上来的时候这一页不会被替换:说一句已保存,不用再按一次。
       notice = _savedNote;
@@ -140,9 +134,7 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
     final endpoint = ref.watch(remoteEndpointProvider);
     final input = _text.text.trim();
     final ready = input.isNotEmpty && !_saving;
-    // 存过的地址和默认地址不同时两个都列出来:一个是兜底,一个是现在用的。
     final current = endpoint.baseUri.toString();
-    final currentIsCustom = _noTrailingSlash(current) != _noTrailingSlash(remoteDshDefaultUrl);
     return OnboardingScaffold(
       leading: canPop
           ? GlassIconButton(
@@ -193,22 +185,15 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
             TextButton(onPressed: _saving ? null : () => unawaited(_paste()), child: Text(l10n.commonPaste)),
           ],
         ),
-        const SizedBox(height: 12),
-        GlassSurface(
-          tier: GlassTier.card,
-          borderRadius: AppShape.radiusLg,
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _AddressLine(label: _defaultLabel, address: remoteDshDefaultUrl),
-              if (currentIsCustom) ...[
-                const SizedBox(height: 10),
-                _AddressLine(label: _currentLabel, address: current, active: true),
-              ],
-            ],
+        if (endpoint.hasBaseUri) ...[
+          const SizedBox(height: 12),
+          GlassSurface(
+            tier: GlassTier.card,
+            borderRadius: AppShape.radiusLg,
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+            child: _AddressLine(label: _currentLabel, address: current, active: true),
           ),
-        ),
+        ],
         if (_notice case final notice?) ...[
           const SizedBox(height: 12),
           Row(
@@ -253,7 +238,6 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
 }
 
 /// 比较地址用:默认地址写的是不带结尾斜杠的样子。
-String _noTrailingSlash(String url) => url.endsWith('/') ? url.substring(0, url.length - 1) : url;
 
 /// 地址一行:左边一个小标签,右边等宽字体的完整地址(太长就换行,不省略)。
 class _AddressLine extends StatelessWidget {

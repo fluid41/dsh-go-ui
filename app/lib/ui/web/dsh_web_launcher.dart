@@ -29,12 +29,14 @@ final class NoDshWeb extends DshWebAccess {
 }
 
 /// [endpoint]'s DSH Web at its root (behind the reverse proxy's mount path, if
-/// any), logged in with the launch token.
+/// any). A launch token, when the pasted line had one, rides on the URL the
+/// page opens with; the Host turns it into a cookie.
 Uri remoteWebUri(RemoteEndpoint endpoint) {
   final base = endpoint.baseUri;
+  final token = endpoint.token;
   return base.replace(
     path: base.path.endsWith('/') ? base.path : '${base.path}/',
-    queryParameters: {'token': endpoint.token},
+    queryParameters: token == null || token.isEmpty ? null : {'token': token},
   );
 }
 
@@ -44,7 +46,7 @@ final dshWebAccessProvider = Provider.autoDispose<DshWebAccess>((ref) {
   switch (host.kind) {
     case HostKind.local:
       final endpoint = ref.watch(remoteEndpointProvider);
-      if (!endpoint.hasToken) {
+      if (!endpoint.hasBaseUri) {
         return NoDshWeb(appL10n.webConnectHostFirst(appL10n.commonRemoteHost));
       }
       return LocalDshWeb(remoteWebUri(endpoint));

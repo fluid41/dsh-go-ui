@@ -215,10 +215,10 @@ class _RootGateState extends ConsumerState<RootGate> {
     final settings = ref.watch(settingsProvider);
     final runtime = ref.watch(localRuntimeProvider.select((s) => (status: s.status, loaded: s.loaded)));
     final prefs = ref.watch(onboardingPrefsProvider);
-    // 连接远程主机:还没有登录令牌时先显示粘贴链接的一页
-    // (ui/connect/remote_connect_page.dart)。它 save() 之后令牌出现,这个 watch
+    // 连接远程主机:还没有地址时先显示填地址的一页
+    // (ui/connect/remote_connect_page.dart)。它 save() 之后地址出现,这个 watch
     // 就把人换回首页,那一页不用自己跳。
-    final hasToken = ref.watch(remoteEndpointProvider.select((endpoint) => endpoint.hasToken));
+    final hasEndpoint = ref.watch(remoteEndpointProvider.select((endpoint) => endpoint.hasBaseUri));
     // Pre-warm the stored UI mode (native / web) alongside settings & runtime
     // so ModeHome does not flash an extra blank AppBackdrop after _Splash.
     final uiModeLoaded = widget.home != null || ref.watch(uiModeProvider.select((m) => m.loaded));
@@ -305,7 +305,7 @@ class _RootGateState extends ConsumerState<RootGate> {
           onKeyDone: _afterKey,
         );
         childKey = 'onboarding';
-      } else if (!hasToken) {
+      } else if (!hasEndpoint) {
         child = const RemoteConnectPage();
         childKey = 'connect';
       } else {

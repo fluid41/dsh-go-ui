@@ -11,54 +11,23 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'remote_credentials.dart';
 
-/// The Host dialed before the person saved another address.
-const remoteDshDefaultUrl = 'https://10.144.144.2:13341';
-
-/// The private CA that signs the endpoint's certificate, verbatim from the
-/// desktop plugin's `tls/ca.crt` (the PEM, not a base64 wrapping).
-const remoteDshCaPem = '''-----BEGIN CERTIFICATE-----
-MIIE9jCCAt6gAwIBAgIIYAJU8Jv+ikYwDQYJKoZIhvcNAQELBQAwGTEXMBUGA1UE
-AxMORFNIIFByaXZhdGUgQ0EwHhcNMjYxMjA2MTIzMjQwWhcNMzYxMjA2MTIzMjQw
-WjAZMRcwFQYDVQQDEw5EU0ggUHJpdmF0ZSBDQTCCAiIwDQYJKoZIhvcNAQEBBQAD
-ggIPADCCAgoCggIBAK9jtLnQZqAvNM+n9JCr/qTwohSGmDDlnjbJ0Np4YuoltAii
-5SLPmAlBDZK4+43PKzbqNvOTIhCIWmw80GJd9NdntXDE4YwYv+lNW45y500a/ESr
-UUxzhQlv0q80zuai+6LNEaB1BfSE7TfmfHx3ld/wuwPR74dPVdbSyrbpQzfxNKPf
-jfNQf5exo6r5JKx98Hr9e3IQM9u68xt6riSaFXkUJzRKPQdTH0QdGmt33EmyonLF
-BKygg69qDTP3panwl0b05P1Elkrg1Kuyi+gLJ3Nf/QUHY8NSokvkYEVScEDg/oET
-MKentEKbecYO3p+GludE6HJKTVeG1VsDzqyNJrUmIHDyq0BBIm4GYzqhl0+o0v+m
-YfERt81qYOb16dAuWyg0uLTBAv273vf2Yjai1mEFJvbzUccEb9JqP1O0Z5Ws9MUq
-hswh342c2pcpaNldUASHvb7GPevskZwFkuYtaZYCFKzKGmQ9RzJUiElCs59ssABq
-pQEGFzDq68rxLF/NJkrW8ynh6RAOUe8wG+hAxFWfMAdRR9GlgLuW5npXMzBP8Ts9
-uS47Lk23LcZZyLRAf8MPUi3kJK7jmodX4r0ed0wUOJUA4WI3ZDsTPzkl0EkoG+S7
-V+h5q/cevSO4RnIIYIS5Zjid86LajvTsJRJEJcF4qd0ClBCuVBHOITeoi8YBAgMB
-AAGjQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQW
-BBS2IWODTHLjHFE6SYU4VWP8TlX+MzANBgkqhkiG9w0BAQsFAAOCAgEAB3FzR/ZV
-LJynjMO05ZrrmFqJdaWhuTDORxoEAB78Vd1+XbDQRj7cbRvywbhG0NR9cefyqFqK
-bSCknrNiMyNKCJaeL6ikrq2gA71m3YeuXWsGq6hsqqEEWgw7GrfJ9DOVo/NbNOQb
-TuuM2eeIGtz+NETNnGPYBa5oCsyyQ8H2MTEnIKInqLy3ZX9wZ4FXmTjZhIIIbPQR
-bInCDL0GH0ngVcR/9iUClIUJU+9Tq5JvJVONwhzUbcJtpTQzxeDe8pdqBJX8L0pm
-4E6ez2IJsEdsQpfpBFLU5p3NQswgNpN7bkeE1CsgGbLuxxpozs1rSbu2Xg0x7E/p
-Qzx5iOikNshMSYoMAg+R5IfKCF/+K6xU8blfBfelrvQ50ThysXohDsghg5RP0TGv
-BE9AIuY3ohmZvLbf5XjgNoU1JpyB06AZnjngmXlxeDbLN9xj3QfD6lb0x5z3Rpgp
-Xud7IEetpoNJZYrQ6Qii14EJJSVJXemikabJqtWoBDgs9WZPJqVrcnHqaqiqTHM7
-PEqBO3H4m9x1MNinony3UfDq4QJhFL6Yl4xdPHWFUTo8aWcYHk5L96lCKr/b98a+
-gehSAUusoRStcfYVTnoAfzpjT7oqWs16to8vl1762/WpKwB5Ysx14tGWOaJWd8cL
-BDJn2iHEoTOZx6BKLUTTwhSEhbOE2r9r4iA=
------END CERTIFICATE-----''';
 
 /// Where to dial and the launch token to log in with.
 class RemoteEndpoint {
   const RemoteEndpoint(this.baseUri, this.token);
 
-  /// Before anything was saved: the default address and no token, so no
-  /// connection is attempted.
-  static final defaults = RemoteEndpoint(Uri.parse(remoteDshDefaultUrl), null);
+  /// Nothing saved yet: no address and no token, so nothing is dialed. The
+  /// app ships with no Host: the address is whatever the person pastes.
+  static final empty = RemoteEndpoint(Uri(), null);
 
   /// `https://host:port` (plus a mount path); never carries the token.
   final Uri baseUri;
 
-  /// The Host's launch token; null or empty until the person saves one.
+  /// The Host's launch token, when the pasted line carried one.
   final String? token;
+
+  /// Whether there is an address to dial (see [empty]).
+  bool get hasBaseUri => baseUri.host.isNotEmpty;
 
   bool get hasToken => token?.isNotEmpty ?? false;
 
@@ -103,7 +72,7 @@ class RemoteEndpointController extends Notifier<RemoteEndpoint> {
   @override
   RemoteEndpoint build() {
     _loaded = _load();
-    return RemoteEndpoint.defaults;
+    return RemoteEndpoint.empty;
   }
 
   /// The saved credentials have been read (a failed read counts as none).
