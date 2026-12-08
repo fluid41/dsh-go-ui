@@ -21,13 +21,13 @@ import 'remote_endpoint.dart';
 class HostConnection {
   const HostConnection({
     required this.client,
-    this._label,
+    String? label,
     required this.isLocal,
     this.kind = HostKind.local,
     this.hostId,
     this.name,
     this.workingDirectory,
-  });
+  }) : _label = label;
 
   final DshClient client;
 
@@ -123,7 +123,7 @@ class LocalConnectionController extends AsyncNotifier<HostConnection?> {
     if (readyFailure case final failure?) Error.throwWithStackTrace(failure.$1, failure.$2);
     // Another machine, not 本机: the host list still calls this slot local, so
     // the label is fixed here instead of built from the kind.
-    final connection = HostConnection(client: client, _label: appL10n.commonRemoteHost, isLocal: false);
+    final connection = HostConnection(client: client, label: appL10n.commonRemoteHost, isLocal: false);
     // HTTP is usable now; keep build pending so ready failures retain Riverpod's retry policy.
     state = AsyncData(connection);
     await ready;
