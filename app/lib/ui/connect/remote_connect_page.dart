@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
 import '../../state/remote_endpoint.dart';
+import '../../state/remote_trust.dart';
 import '../common/field_paste.dart';
 import '../onboarding/onboarding_scaffold.dart';
 import '../shell/page_frame.dart' show GlassIconButton;
@@ -29,6 +30,13 @@ const _connectLabel = '连接';
 const _currentLabel = '当前';
 const _tokenStaysLocal = '地址和令牌只保存在这台手机上，由系统加密';
 const _savedNote = '已保存，正在连接…';
+const _needAddress = '这里没有地址，请粘桌面端给出的链接';
+const _trustTitle = '这台主机的证书还不受信任';
+const _trustBody = '自签证书没有第三方能替你核对。确认下面这枚证书就是桌面端那台机器，再信任它；信任过就不再问。';
+const _trustFingerprint = '指纹（SHA-1）';
+const _trustIssuer = '签发者';
+const _trustValidity = '有效期至';
+const _trustAction = '信任并连接';
 
 /// 全屏的「连接远程主机」:一栏地址输入、已保存的地址、连接按钮。
 ///
@@ -56,6 +64,9 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
   String? _notice;
   bool _noticeIsError = true;
 
+  /// 刚才那次握手出示了一枚没人信任过的证书:先问人,再连。
+  UntrustedCertificate? _pending;
+
   @override
   void initState() {
     super.initState();
@@ -80,7 +91,10 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
 
   /// 输入一变就重建(「连接」按不按得了看输入),并收起上一句提示:那是上一次按
   /// 「连接」的结论。
-  void _refresh() => setState(() => _notice = null);
+  void _refresh() => setState(() {
+        _notice = null;
+        _pending = null;
+      });
 
   void _settle() {
     if (mounted && !_loaded) setState(() => _loaded = true);
@@ -92,6 +106,17 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
     _text.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
   }
 
+  /// 人点过「信任并连接」之后:记下这枚证书,再走一遍连接。
+  Future<void> _trust() async {
+    final pending = _pending;
+    if (pending == null || _saving) return;
+    setState(() => _saving = true);
+    await RemoteTrust.instance.trust(pending);
+    if (!mounted) return;
+    setState(() => _saving = false);
+    await _connect();
+  }
+
   /// 交给 [RemoteEndpointController.save]:链接、token、只给地址都认。
   Future<void> _connect() async {
     final input = _text.text.trim();
@@ -100,7 +125,28 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
     setState(() {
       _saving = true;
       _notice = null;
+      _pending = null;
     });
+    // 先探一次证书:陌生人出示的证书要人点过信任才连,否则保存后启动门就把这一
+    // 页换掉,人再也看不到这枚证书。
+    final parts = parseRemoteEndpointInput(input, ref.read(remoteEndpointProvider));
+    if (parts.baseUri.host.isEmpty) {
+      setState(() {
+        _saving = false;
+        _notice = _needAddress;
+        _noticeIsError = true;
+      });
+      return;
+    }
+    final reachable = await RemoteTrust.instance.probe(parts.baseUri);
+    if (!mounted) return;
+    if (!reachable) {
+      setState(() {
+        _saving = false;
+        _pending = RemoteTrust.instance.rejected.value;
+      });
+      return;
+    }
     final saved = await ref.read(remoteEndpointProvider.notifier).save(input);
     // 成功时地址已经出现,启动门正把这一页换成首页(mounted 已为 false)。
     if (!mounted) return;
@@ -194,6 +240,48 @@ class _RemoteConnectPageState extends ConsumerState<RemoteConnectPage> with Fiel
             child: _AddressLine(label: _currentLabel, address: current, active: true),
           ),
         ],
+        if (_pending case final pending?) ...[
+          const SizedBox(height: 12),
+          GlassSurface(
+            tier: GlassTier.card,
+            borderRadius: AppShape.radiusLg,
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(AppIcons.warning, size: 16, color: colors.warning),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _trustTitle,
+                        style: theme.textTheme.titleSmall?.copyWith(color: colors.warning),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _trustBody,
+                  style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary),
+                ),
+                const SizedBox(height: 10),
+                _TrustLine(label: _trustIssuer, value: pending.issuer),
+                const SizedBox(height: 8),
+                _TrustLine(label: _trustValidity, value: _date(pending.validUntil)),
+                const SizedBox(height: 8),
+                _TrustLine(label: _trustFingerprint, value: pending.sha1),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.tonal(
+            key: const ValueKey('remote-connect-trust'),
+            onPressed: _saving ? null : () => unawaited(_trust()),
+            child: Text(_trustAction),
+          ),
+        ],
         if (_notice case final notice?) ...[
           const SizedBox(height: 12),
           Row(
@@ -270,4 +358,34 @@ class _AddressLine extends StatelessWidget {
       ],
     );
   }
+}
+
+/// 信任卡片里的一行:标签在上、值在下(指纹很长,要能折行)。
+class _TrustLine extends StatelessWidget {
+  const _TrustLine({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = DshColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary)),
+        const SizedBox(height: 2),
+        Text(value, style: AppType.mono(size: 13, color: theme.colorScheme.onSurface)),
+      ],
+    );
+  }
+}
+
+/// `2029-03-10`:证书有效期只到天。
+String _date(DateTime time) {
+  final local = time.toLocal();
+  final month = local.month.toString().padLeft(2, '0');
+  final day = local.day.toString().padLeft(2, '0');
+  return '${local.year}-$month-$day';
 }
