@@ -150,10 +150,14 @@ class TrustingHttpOverrides extends HttpOverrides {
         subject: certificate.subject,
         issuer: certificate.issuer,
         validUntil: certificate.endValidity,
-        sha1: certificate.sha1,
+        sha1: _hex(certificate.sha1),
       );
       return false;
     };
     return client;
   }
 }
+
+/// `AB12…`:指纹给人核对,用大写十六进制。
+String _hex(List<int> bytes) =>
+    bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join().toUpperCase();
