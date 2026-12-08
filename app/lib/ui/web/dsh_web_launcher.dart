@@ -50,7 +50,7 @@ final dshWebAccessProvider = Provider.autoDispose<DshWebAccess>((ref) {
       return LocalDshWeb(remoteWebUri(endpoint));
     // A stored SSH or relay host has no page in this build.
     case HostKind.ssh || HostKind.relay:
-      return const NoDshWeb(appL10n.remoteUnavailable);
+      return NoDshWeb(appL10n.remoteUnavailable);
   }
 });
 
