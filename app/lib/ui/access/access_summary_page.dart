@@ -61,7 +61,6 @@ class AccessSummaryPage extends ConsumerWidget {
               AccessItemTile(
                 item: item,
                 state: state,
-                vendor: readings.vendor,
                 onTap: () => openAccessItem(context, item),
               ),
           ],

@@ -11,7 +11,6 @@ import '../speech/speech_settings.dart' show companionEffectiveVoiceProvider;
 import '../state/android_features.dart' show operatingSystemProvider;
 import '../state/companion_agent_state.dart';
 import '../state/models_state.dart' show modelSelectionScopeProvider;
-import '../state/phone_state.dart' show phoneChannelProvider;
 import 'companion_agent.dart';
 import 'companion_agent_task_ui.dart';
 import 'companion_float.dart';
@@ -105,7 +104,6 @@ class CompanionAlwaysOnOwner {
   bool? _sentRunning;
   int _sentSteps = 0;
   CompanionPhoneLines _phoneLines = CompanionPhoneLines();
-  StreamSubscription<void>? _phoneStops;
   bool _fromFloat = false;
   final _spokenReplies = <String>{};
   final _voices = <String, ({String bubble, int chars, int utterance, bool ambient})>{};
@@ -282,7 +280,6 @@ class CompanionAlwaysOnOwner {
             : parsed.words);
     final words = parsed?.words;
     final steps = agent.phoneSteps;
-    _watchPhoneStops(_onPhone);
     if (reply == null || visible.isEmpty) return;
     // Her status can stay put while her words go on: those are still heard.
     final fresh = visible != _sentText || _sentRunning != agent.replyRunning || steps != _sentSteps;
@@ -343,17 +340,6 @@ class CompanionAlwaysOnOwner {
   }
 
   bool get _onPhone => agent.replyRunning && agent.phoneSteps > 0;
-
-  /// While she works on the phone, the person stopping it from the island or
-  /// pill stops her voice too.
-  void _watchPhoneStops(bool onPhone) {
-    if (onPhone) {
-      _phoneStops ??= companionPhoneUserStops(ref.read(phoneChannelProvider).statusChanges).listen((_) => _hush());
-    } else if (_phoneStops != null) {
-      unawaited(_phoneStops!.cancel());
-      _phoneStops = null;
-    }
-  }
 
   /// The reply update still waiting in [_notificationQueue].
   _ReplyUpdate? _replyUpdate;
@@ -457,7 +443,6 @@ class CompanionAlwaysOnOwner {
     unawaited(_input.cancel());
     unawaited(_voiceEvents.cancel());
     unawaited(_voiceStops.cancel());
-    _watchPhoneStops(false);
     _screen.dispose();
     _screenRoute?.close();
   }

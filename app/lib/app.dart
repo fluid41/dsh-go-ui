@@ -9,14 +9,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'companion/companion_initiative_owner.dart' show companionInitiativeProvider;
 import 'companion/companion_always_on.dart' show companionAlwaysOnOwnerProvider;
 import 'companion/companion_residency.dart' show companionResidencyProvider;
-import 'companion/companion_state.dart' show companionPhoneSessionsBridgeProvider;
-import 'state/phone_operator_state.dart' show phoneOperatorBridgeProvider;
 import 'pets/pet_overlay_bridge.dart' show petOverlayBridgeProvider;
 import 'pets/pet_sheets.dart';
 import 'l10n/l10n.dart';
 import 'performance/performance_state.dart';
 import 'performance/refresh_rate.dart';
-import 'remote/remote_background.dart';
 import 'state/app_info.dart';
 import 'state/appearance_state.dart';
 import 'state/locale_state.dart';
@@ -218,12 +215,6 @@ class _DshAppState extends ConsumerState<DshApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.home == null) ref.watch(remoteBackgroundProvider);
-    // Only Android's native phone control knows her sessions.
-    if (Platform.isAndroid) {
-      ref.watch(companionPhoneSessionsBridgeProvider);
-      ref.watch(phoneOperatorBridgeProvider);
-    }
     ref.watch(companionAlwaysOnOwnerProvider);
     if (ref.watch(companionResidencyProvider.select((s) => s.enabled))) {
       ref.watch(petOverlayBridgeProvider);

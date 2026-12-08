@@ -19,14 +19,15 @@ import '../../state/hosts_state.dart';
 import '../../state/notify_state.dart';
 import '../../state/ohos_linux_state.dart';
 import '../../state/onboarding_state.dart';
+import '../../state/remote_endpoint.dart';
 import '../../state/settings_state.dart';
 import '../../state/ui_mode_state.dart';
 import '../../ui_config/ui_skill.dart';
 import '../../usage/usage_stats.dart';
 import '../common/usage_privacy_notice.dart';
+import '../connect/remote_connect_page.dart';
 import '../onboarding/onboarding_flow.dart';
 import '../onboarding/setup_progress.dart';
-import '../remote/remote_screen.dart';
 import '../theme/theme.dart';
 import '../web/mode_home.dart';
 import 'brand_mark.dart';
@@ -80,9 +81,6 @@ class _RootGateState extends ConsumerState<RootGate> {
 
   /// The setup step asks 本机 or 远程主机 first ([runtimeStepAsks]).
   bool _chooseRuntime = false;
-
-  /// The host list is open over the setup step.
-  bool _pickingRemote = false;
 
   /// First run on this phone, setting up while the runtime unpacks
   /// (docs/design/onboarding-parallel-setup.md).
@@ -168,31 +166,6 @@ class _RootGateState extends ConsumerState<RootGate> {
     unawaited(_prefs.setSetupStep(null));
   }
 
-  /// 「远程主机」: the host list over the setup step. Picking a host there
-  /// (it closes itself) finishes first run without the runtime; coming back
-  /// without one returns to the choice.
-  Future<void> _useRemote() async {
-    if (_pickingRemote) return;
-    _pickingRemote = true;
-    _observeSetup(UsageOperation.onboardingRemote);
-    try {
-      await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const RemoteScreen()));
-    } finally {
-      _pickingRemote = false;
-    }
-    if (!mounted || ref.read(activeHostProvider).isLocal) {
-      _setupUsage?.call(UsageOutcome.cancelled);
-      _setupUsage = null;
-      return;
-    }
-    if (_beside) _leaveBeside();
-    await ref.read(onboardingPrefsProvider.notifier).setLocalDeclined(true);
-    // What installing does on the other path: Android 13 asks about
-    // notifications once the channels exist, before the first reply lands.
-    unawaited(ref.read(notifyChannelProvider).status().then<void>((_) {}, onError: (_) {}));
-    _goTo(null);
-  }
-
   /// 「和角色聊天」: 酒馆 talks to the model itself, so it needs neither the
   /// runtime nor a key before the first message (it asks then). The app runs
   /// without the runtime, as on a remote host, until 工作 installs it; every
@@ -242,6 +215,10 @@ class _RootGateState extends ConsumerState<RootGate> {
     final settings = ref.watch(settingsProvider);
     final runtime = ref.watch(localRuntimeProvider.select((s) => (status: s.status, loaded: s.loaded)));
     final prefs = ref.watch(onboardingPrefsProvider);
+    // 连接远程主机:还没有登录令牌时先显示粘贴链接的一页
+    // (ui/connect/remote_connect_page.dart)。它 save() 之后令牌出现,这个 watch
+    // 就把人换回首页,那一页不用自己跳。
+    final hasToken = ref.watch(remoteEndpointProvider.select((endpoint) => endpoint.hasToken));
     // Pre-warm the stored UI mode (native / web) alongside settings & runtime
     // so ModeHome does not flash an extra blank AppBackdrop after _Splash.
     final uiModeLoaded = widget.home != null || ref.watch(uiModeProvider.select((m) => m.loaded));
@@ -282,6 +259,9 @@ class _RootGateState extends ConsumerState<RootGate> {
     if (runtime.status.phase == RuntimePhase.running) _publishDiagnostics();
 
     final Widget child;
+    // Which page is up, for the switcher at the end: 连接页 and 首页 are different
+    // pages, so they must not share a key or the swap would not cross-fade.
+    final String childKey;
     final pendingStep = _decided
         ? _step
         : (settings.loaded && runtime.loaded && prefs.loaded
@@ -298,6 +278,7 @@ class _RootGateState extends ConsumerState<RootGate> {
         'waiting: settings ${settings.loaded}, engine ${runtime.loaded}, setup ${prefs.loaded}, uiMode $uiModeLoaded',
       );
       child = const _Splash();
+      childKey = 'splash';
     } else {
       if (!_decided) {
         _decided = true;
@@ -315,7 +296,6 @@ class _RootGateState extends ConsumerState<RootGate> {
           onAppearanceDone: _afterAppearance,
           onAccessDone: _afterAccess,
           onFinished: _afterFinishing,
-          onRemote: _useRemote,
           onWelcomeDone: () {
             unawaited(ref.read(onboardingPrefsProvider.notifier).markWelcomeSeen());
             _chooseRuntime = runtimeStepAsks(ref.read(localRuntimeProvider).status);
@@ -324,10 +304,15 @@ class _RootGateState extends ConsumerState<RootGate> {
           onRuntimeDone: _afterRuntime,
           onKeyDone: _afterKey,
         );
+        childKey = 'onboarding';
+      } else if (!hasToken) {
+        child = const RemoteConnectPage();
+        childKey = 'connect';
       } else {
         // The native shell or the web page, by 界面 (ui_mode_state.dart); an
         // install from before usage statistics is told about them there, once.
         child = UsageUpgradeNotice(child: widget.home ?? const ModeHome());
+        childKey = 'home';
       }
     }
     if (child is! _Splash && !_launchReady) {
@@ -345,7 +330,7 @@ class _RootGateState extends ConsumerState<RootGate> {
       switchInCurve: AppMotion.enter,
       switchOutCurve: AppMotion.exit,
       child: KeyedSubtree(
-        key: ValueKey(child is _Splash ? 'splash' : (_step == null ? 'home' : 'onboarding')),
+        key: ValueKey(childKey),
         child: child,
       ),
     );

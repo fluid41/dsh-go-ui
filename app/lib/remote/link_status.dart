@@ -1,8 +1,3 @@
-import 'dart:async';
-import 'dart:math' as math;
-
-import 'package:dsh_client/dsh_client.dart';
-
 import '../l10n/l10n.dart';
 
 /// Where a remote host link stands. Local hosts don't use this (the engine
@@ -14,7 +9,7 @@ enum HostLinkPhase {
   /// First attempt in progress; [HostLinkStatus.step] says which stage.
   connecting,
 
-  /// A [DshClient] is ready.
+  /// The endpoint's client is ready.
   connected,
 
   /// Lost (or never reached) and retrying with backoff.
@@ -25,8 +20,8 @@ enum HostLinkPhase {
   failed,
 }
 
-/// The visible stages of an SSH connect, in order. Relay links use
-/// [connect] and [login] only.
+/// The visible stages a stored remote host's link went through, in order. The
+/// endpoint connection publishes none (its phase alone says where it stands).
 enum HostLinkStep {
   connect,
   verifyHostKey,
@@ -177,11 +172,6 @@ class RemoteNetworkStatus {
       : 'unknown';
 }
 
-/// Optional support; SSH links and older backends need no synthetic measurements.
-abstract interface class NetworkInspectableHostLink {
-  Future<RemoteNetworkStatus?> inspectNetwork();
-}
-
 class HostLinkStatus {
   const HostLinkStatus(
     this.phase, {
@@ -257,91 +247,4 @@ class HostLinkStatus {
 
   @override
   String toString() => 'HostLinkStatus($phase, step: $step, attempt: $attempt, error: $error)';
-}
-
-/// A connection to one non-local DSH host, SSH or relay.
-///
-/// [open] resolves with the first ready [DshClient]; later the link keeps
-/// itself alive (keepalive, network changes, backoff) and publishes a fresh
-/// client on [clients] when the old one can't be recovered (e.g. the remote
-/// `dsh web` restarted on another port). The previous client is closed by
-/// the link after the new one has been published.
-abstract class HostLink {
-  HostLinkStatus get status;
-  Stream<HostLinkStatus> get statuses;
-
-  /// The ready client while connected.
-  DshClient? get currentClient;
-
-  /// Replacement clients after the first one.
-  Stream<DshClient> get clients;
-
-  Future<DshClient> open();
-
-  /// Network changed / app resumed: check now instead of waiting for backoff.
-  void kick();
-
-  /// Gives up any backoff and tries again from scratch (the "重试" button).
-  void retry();
-
-  Future<void> close();
-}
-
-/// Exponential backoff with full jitter: 1, 2, 4 … capped at [max].
-class Backoff {
-  Backoff({
-    this.initial = const Duration(seconds: 1),
-    this.max = const Duration(seconds: 30),
-    this.maxAttempts = 8,
-    math.Random? random,
-  }) : _random = random ?? math.Random();
-
-  final Duration initial;
-  final Duration max;
-
-  /// Attempts before giving up; `null` retries forever.
-  final int? maxAttempts;
-  final math.Random _random;
-  int attempt = 0;
-
-  bool get exhausted => maxAttempts != null && attempt >= maxAttempts!;
-
-  /// Delay before the next attempt; increments [attempt].
-  Duration next() {
-    attempt++;
-    final exp = initial.inMilliseconds * math.pow(2, attempt - 1);
-    final capped = math.min(exp.toDouble(), max.inMilliseconds.toDouble());
-    // Half fixed, half jitter: never zero, still spread out.
-    final ms = capped / 2 + _random.nextDouble() * capped / 2;
-    return Duration(milliseconds: ms.round());
-  }
-
-  void reset() => attempt = 0;
-}
-
-/// A timer that can be cut short (network change / retry) — the wait between
-/// reconnect attempts.
-class InterruptibleDelay {
-  Timer? _timer;
-  Completer<void>? _completer;
-
-  Future<void> wait(Duration duration) {
-    cancel();
-    final completer = _completer = Completer<void>();
-    _timer = Timer(duration, () {
-      if (!completer.isCompleted) completer.complete();
-    });
-    return completer.future;
-  }
-
-  /// Ends the current wait now.
-  void skip() {
-    _timer?.cancel();
-    final completer = _completer;
-    if (completer != null && !completer.isCompleted) completer.complete();
-  }
-
-  void cancel() => skip();
-
-  bool get waiting => _completer != null && !_completer!.isCompleted;
 }

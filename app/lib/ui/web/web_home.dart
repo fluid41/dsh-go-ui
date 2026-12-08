@@ -45,11 +45,9 @@ import '../companion/companion_page.dart';
 import '../forum/forum_link_host.dart';
 import '../notify/chat_alert_host.dart';
 import '../pets/pet_settings_page.dart';
-import '../remote/remote_web/remote_web_page.dart';
 import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
 import 'dsh_web_launcher.dart';
-import 'local_web_screen.dart';
 import 'web_handle.dart';
 import 'web_target.dart';
 import 'web_view_page.dart';
@@ -73,7 +71,7 @@ class WebHome extends ConsumerStatefulWidget {
 class _WebHomeState extends ConsumerState<WebHome> {
   var _link = DshWebLink();
 
-  bool get _scripted => ref.read(activeHostProvider).kind != HostKind.relay;
+  bool get _scripted => ref.read(activeHostProvider).kind == HostKind.local;
 
   /// The conversation the page last reported (or was sent to).
   String? _webSession;
@@ -130,9 +128,10 @@ class _WebHomeState extends ConsumerState<WebHome> {
   }
 
   Future<void> _open(WebOpenRequest request, DshWebLink link) async {
-    // A DSH Remote host's page takes no scripts (remote_web_page.dart), nor
-    // does the empty page while it is away: it stays where it is, and a share
-    // falls back at once, not in 30 seconds or on some later host's page.
+    // A page that isn't this build's endpoint (a stored host with no page)
+    // takes no scripts, nor does the empty page while it is away: it stays
+    // where it is, and a share falls back at once, not in 30 seconds or on
+    // some later host's page.
     final scripted = identical(link, _link) && _scripted;
     if (scripted) await link.open(request.target);
     final compose = request.compose;
@@ -184,14 +183,13 @@ class _WebHomeState extends ConsumerState<WebHome> {
     final link = _link;
     void onSession(String? id) => _onSession(link, id);
     final Widget page = switch (access) {
-      LocalDshWeb() => LocalWebScreen(key: ObjectKey(link), handle: _handle, link: link, onSession: onSession),
-      SshDshWeb(:final url, :final hostName) => WebViewPage(
-        // A new forward (reconnect) or layout switch: a new page.
+      LocalDshWeb(:final url) => WebViewPage(
+        // A new endpoint or layout switch: a new page.
         key: ValueKey((link, url, phoneLayout)),
         url: url,
         title: context.l10n.webTitle,
-        subtitle: hostName,
-        externalDisabledReason: context.l10n.webSshAppOnly,
+        subtitle: context.l10n.commonRemoteHost,
+        externalDisabledReason: context.l10n.webLocalAppOnly,
         // Android suspends the page in the background and its socket drops.
         reloadAfterBackground: const Duration(seconds: 60),
         dshWeb: true,
@@ -200,13 +198,6 @@ class _WebHomeState extends ConsumerState<WebHome> {
         root: true,
         link: link,
         onSession: onSession,
-      ),
-      // A new Noise session (a reconnect): a new page and lease.
-      RelayDshWeb(:final carrier, :final session) => RemoteWebPage(
-        key: ObjectKey(session),
-        carrier: carrier,
-        session: session,
-        leading: _handle(44),
       ),
       NoDshWeb(:final reason) => _NoWeb(reason: reason, handle: _handle),
     };
@@ -370,18 +361,6 @@ class _WebEntryHostState extends ConsumerState<WebEntryHost> {
         );
       case OpenChatEntry(:final host, :final sessionId):
         if (!mounted || !await DiscardGuard.confirmLeave(context) || !mounted) return;
-        if (host.kind == HostKind.ssh) {
-          final selection = ref.read(currentSessionProvider.notifier).selectionRevision;
-          await ref.read(hostsProvider.notifier).ready;
-          if (!mounted || generation != _entryGeneration) return;
-          if (ref.read(currentSessionProvider.notifier).selectionRevision != selection) return;
-          final hosts = ref.read(hostsProvider);
-          if (hosts.sshById(host.id) == null) {
-            final problem = hosts.loaded ? context.l10n.webChatGone : context.l10n.commonFailedTryAgain;
-            ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
-            return;
-          }
-        }
         Navigator.of(context, rootNavigator: true).popUntil((route) => route.isFirst);
         // The page follows the current conversation (WebHome).
         ref.read(activeHostProvider.notifier).select(host);

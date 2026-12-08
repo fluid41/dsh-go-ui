@@ -1,19 +1,12 @@
-import 'package:dsh_remote/dsh_remote.dart' show RemoteHostSession, RemoteTunnelCarrier;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
-import '../../remote/ssh/ssh_link.dart';
-import '../../state/android_features.dart';
-import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/plugins_state.dart' show installedPluginsProvider;
-import '../../state/read_list_identity.dart';
-import '../../state/remote_web_state.dart';
+import '../../state/remote_endpoint.dart';
 import '../../state/settings_state.dart';
 import '../../state/ui_mode_state.dart';
-import '../remote/remote_web/remote_web_page.dart';
-import 'local_web_screen.dart';
 import 'web_target.dart';
 import 'web_view_page.dart';
 
@@ -22,30 +15,11 @@ sealed class DshWebAccess {
   const DshWebAccess();
 }
 
-/// 本机: the on-device engine's `dsh web` ([LocalWebScreen] handles a
-/// stopped engine itself).
+/// 本机: the DSH Web UI of the endpoint this build talks to, served by the
+/// other machine over HTTPS with its launch token.
 final class LocalDshWeb extends DshWebAccess {
-  const LocalDshWeb();
-}
-
-/// An SSH host: the remote `dsh web` through the app's local forward.
-///
-/// DSH's browser fence accepts any loopback Host, so the WebView can talk to
-/// `127.0.0.1:<forward port>` directly; the launch token logs it in.
-final class SshDshWeb extends DshWebAccess {
-  const SshDshWeb(this.url, this.hostName);
+  const LocalDshWeb(this.url);
   final Uri url;
-  final String hostName;
-}
-
-/// A DSH Remote host: its DSH Web through the Remote tunnel, on the live
-/// Noise session ([RemoteWebPage]; Android and iPhone, the Host's Remote
-/// plugin 0.6.6 or later with DSH Web running). It lands on the home page:
-/// the page gets no JavaScript bridge, so no [DshWebTarget].
-final class RelayDshWeb extends DshWebAccess {
-  const RelayDshWeb(this.carrier, this.session);
-  final RemoteTunnelCarrier carrier;
-  final RemoteHostSession session;
 }
 
 /// No web page for this host right now; [reason] says why.
@@ -54,39 +28,29 @@ final class NoDshWeb extends DshWebAccess {
   final String reason;
 }
 
+/// [endpoint]'s DSH Web at its root (behind the reverse proxy's mount path, if
+/// any), logged in with the launch token.
+Uri remoteWebUri(RemoteEndpoint endpoint) {
+  final base = endpoint.baseUri;
+  return base.replace(
+    path: base.path.endsWith('/') ? base.path : '${base.path}/',
+    queryParameters: {'token': endpoint.token},
+  );
+}
+
 /// The active host's DSH Web, if it has one the app can reach.
 final dshWebAccessProvider = Provider.autoDispose<DshWebAccess>((ref) {
   final host = ref.watch(activeHostProvider);
   switch (host.kind) {
     case HostKind.local:
-      return const LocalDshWeb();
-    case HostKind.relay:
-      final os = ref.watch(operatingSystemProvider);
-      if (os != 'android' && os != 'ios') return NoDshWeb(appL10n.webRelayUnavailable);
-      // Rebuild on session replacement and link changes; the answer itself is
-      // read at once, for a tap nothing watched before (their first events
-      // arrive a moment later).
-      ref.watch(remoteWebSessionProvider);
-      ref.watch(hostLinkStatusProvider(host));
-      final connection = ref.watch(readListLiveConnectionProvider);
-      if (liveDshWebSession(connection) case final session?) {
-        return RelayDshWeb(connection!.client.carrier as RemoteTunnelCarrier, session);
+      final endpoint = ref.watch(remoteEndpointProvider);
+      if (!endpoint.hasToken) {
+        return NoDshWeb(appL10n.webConnectHostFirst(appL10n.commonRemoteHost));
       }
-      // Connected without `dsh.web.v1`: an older Remote plugin, or DSH Web
-      // not running on the Host.
-      if (isLiveTunnel(connection)) return NoDshWeb(appL10n.remoteWebHostNotReady);
-      return NoDshWeb(appL10n.webConnectHostFirst(ref.watch(hostNameProvider(host)) ?? appL10n.commonRemoteHost));
-    case HostKind.ssh:
-      // Rebuild once the link connects (or reconnects to a new process).
-      ref.watch(hostLinkStatusProvider(host));
-      final link = ref.watch(hostLinkProvider(host));
-      final name = ref.watch(hostNameProvider(host)) ?? appL10n.webSshHost;
-      final port = link is SshHostLink ? link.localPort : null;
-      final token = link is SshHostLink ? link.endpoint?.token : null;
-      if (port == null || token == null) {
-        return NoDshWeb(appL10n.webConnectHostFirst(name));
-      }
-      return SshDshWeb(localWebUri('http://127.0.0.1:$port', token), name);
+      return LocalDshWeb(remoteWebUri(endpoint));
+    // A stored SSH or relay host has no page in this build.
+    case HostKind.ssh || HostKind.relay:
+      return const NoDshWeb(appL10n.remoteUnavailable);
   }
 });
 
@@ -121,37 +85,23 @@ void openDshWeb(BuildContext context, WidgetRef ref, {DshWebTarget target = cons
   }
   final Widget page;
   switch (ref.read(dshWebAccessProvider)) {
-    case LocalDshWeb():
-      page = LocalWebScreen(target: target);
-    case SshDshWeb(:final url, :final hostName):
+    case LocalDshWeb(:final url):
       page = WebViewPage(
+        // A new endpoint or layout switch: a new page.
+        key: ValueKey(url),
         url: url,
         title: context.l10n.webTitle,
-        subtitle: hostName,
-        externalDisabledReason: context.l10n.webSshAppOnly,
+        subtitle: context.l10n.commonRemoteHost,
+        externalDisabledReason: context.l10n.webLocalAppOnly,
         // Android suspends the page in the background and its socket drops.
         reloadAfterBackground: const Duration(seconds: 60),
         dshWeb: true,
         phoneLayout: ref.read(settingsProvider).webPhoneLayout,
         openTarget: target,
       );
-    case RelayDshWeb(:final carrier, :final session):
-      // One page at a time: a second tap while it is up adds nothing (a
-      // second open would revoke the first page's lease).
-      if (_relayWebRoute?.isActive ?? false) return;
-      final route = MaterialPageRoute<void>(
-        builder: (_) => RemoteWebPage(carrier: carrier, session: session),
-      );
-      _relayWebRoute = route;
-      Navigator.of(context).push(route);
-      return;
     case NoDshWeb(:final reason):
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(reason)));
       return;
   }
   Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
 }
-
-/// The last pushed [RemoteWebPage]'s route: no longer active once popped or
-/// its navigator is gone.
-Route<void>? _relayWebRoute;

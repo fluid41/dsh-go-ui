@@ -32,10 +32,8 @@ import '../notify/chat_alert_host.dart';
 import '../notify/voice_model_host.dart';
 import '../plugins/plugins_screen.dart';
 import '../pets/pet_settings_page.dart';
-import '../phone/phone_stop_watcher.dart';
-import '../phone/system_actions_host.dart';
 import '../remote/host_switcher.dart' show showHostSheet;
-import '../remote/remote_screen.dart';
+import '../connect/remote_connect_page.dart';
 import '../safe_mode/safe_mode_notice_listener.dart';
 import '../session/session_detail_page.dart';
 import '../settings/search/settings_search_page.dart';
@@ -233,7 +231,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
     final page = switch (destination) {
       // The active host's DSH Web, as every other 网页版 entry opens it.
       DrawerDestination.web => null,
-      DrawerDestination.remote => const RemoteScreen(),
+      DrawerDestination.remote => const RemoteConnectPage(),
       DrawerDestination.plugins => const PluginsScreen(),
       DrawerDestination.engine => const EngineScreen(),
       DrawerDestination.settings => const SettingsScreen(),
@@ -318,8 +316,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
     ref.listen<void>(petOverlayBridgeProvider, (_, _) {});
     final openSignals = Listenable.merge([_drawerOpen, _quickPanelOpen]);
     return SafeModeNoticeListener(
-      child: PhoneStopWatcher(
-        child: ListenableBuilder(
+      child: ListenableBuilder(
           listenable: openSignals,
           builder: (context, child) => PopScope(
             canPop: !_drawerOpen.value && !_quickPanelOpen.value && !(selecting && sidebar),
@@ -359,12 +356,8 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
                         const BackgroundNetHost()
                       else ...[
                         const BackgroundPauseHost(),
-                        if (ref.watch(operatingSystemProvider) == 'ohos') ...[
-                          // 系统操作: its session and a handoff's prompt (draws nothing here).
-                          const SystemActionsHost(),
-                          // How a reset asked for before the app reopened came out (draws nothing).
-                          const ResetReceiptHost(),
-                        ],
+                        // How a reset asked for before the app reopened came out (draws nothing).
+                        if (ref.watch(operatingSystemProvider) == 'ohos') const ResetReceiptHost(),
                       ],
                       // Daily update check + install resume (draws nothing).
                       const UpdateLaunchCheck(),
@@ -476,7 +469,6 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
             ),
           ),
         ),
-      ),
     );
   }
 }
