@@ -14,6 +14,9 @@ jobs:
   apk:
     name: flutter build apk
     runs-on: ubuntu-latest
+    env:
+      # upstream defaults to aliyun mirrors; the runner gets 502 from them
+      DSH_MAVEN_MIRRORS: '0'
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
