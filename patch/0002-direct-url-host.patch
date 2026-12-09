@@ -1011,6 +1011,18 @@ index 0000000..c7ae844
 +/// `AB12…`:指纹给人核对,用大写十六进制。
 +String _hex(List<int> bytes) =>
 +    bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join().toUpperCase();
+diff --git a/app/lib/ui/chat/model_sheet.dart b/app/lib/ui/chat/model_sheet.dart
+index e1ac445..2f19c03 100644
+--- a/app/lib/ui/chat/model_sheet.dart
++++ b/app/lib/ui/chat/model_sheet.dart
+@@ -552,6 +552,7 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
+               padding: _emptyPadding,
+               icon: AppIcons.offline,
+               title: l10n.viewModelLoadFailed,
++              message: '${catalogAsync.error}',
+               action: FilledButton.tonal(
+                 onPressed: () => ref.invalidate(modelCatalogProvider),
+                 child: Text(l10n.commonRetry),
 diff --git a/app/lib/ui/plugins/islands/island_gate.dart b/app/lib/ui/plugins/islands/island_gate.dart
 index db5cea1..d8a46ae 100644
 --- a/app/lib/ui/plugins/islands/island_gate.dart
@@ -2287,27 +2299,33 @@ index 1aafa1e..da9b996 100644
      final first = parts.first;
      final eq = first.indexOf('=');
 diff --git a/packages/dsh_client/lib/src/session_api.dart b/packages/dsh_client/lib/src/session_api.dart
-index b9d8896..4d9b7f2 100644
+index b9d8896..794b01f 100644
 --- a/packages/dsh_client/lib/src/session_api.dart
 +++ b/packages/dsh_client/lib/src/session_api.dart
-@@ -745,7 +745,19 @@ class DshClient {
+@@ -745,9 +745,25 @@ class DshClient {
    Future<ModelCatalog> listModels() async {
      final read = tryBackgroundListRead(BackgroundListKind.models);
      if (read != null) return (await read) as ModelCatalog;
 -    return ModelCatalog.fromJson(await rpc.call('session/modelCatalog'));
 +    return ModelCatalog.fromJson(await _modelCatalog());
-+  }
-+
+   }
+ 
 +  /// Names the catalog endpoint by Host generation: this client targets
 +  /// `session/modelCatalog`, and newer Hosts moved it to
 +  /// `modelController/catalog`, where the old name answers 404.
 +  Future<Object?> _modelCatalog() async {
 +    try {
-+      return await rpc.call('session/modelCatalog');
++      return await rpc.call('session/modelCatalog').timeout(_catalogTimeout);
 +    } on DshHttpException catch (error) {
 +      if (error.statusCode != 404) rethrow;
-+      return rpc.call('modelController/catalog');
++      return rpc.call('modelController/catalog').timeout(_catalogTimeout);
 +    }
-   }
- 
++  }
++
++  /// Bounded so a Host that stalls on one provider cannot leave the picker
++  /// spinning forever.
++  static const _catalogTimeout = Duration(seconds: 30);
++
    /// Switch this session's model, retaining the selection-only API.
+   Future<ModelSelection> setModel(
+     String sessionId, {
