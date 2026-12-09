@@ -523,6 +523,10 @@ class RuntimeLogSnapshot {
   final int throughSeq;
 }
 
+List<RuntimeLogEntry> _logEntries(Object? raw) => [
+  for (final entry in raw as List) RuntimeLogEntry.fromMap(entry as Map<Object?, Object?>),
+];
+
 /// One-off message from the native side, e.g. "已用安全模式启动".
 class RuntimeNoticeEvent extends RuntimeEvent {
   const RuntimeNoticeEvent(this.text);
@@ -577,17 +581,25 @@ class ManagedSkillInstallResponse {
 }
 
 /// Dart side of the `dsh/runtime` platform channels implemented in Kotlin.
-///
-/// No local engine exists in this build, so every method is a stub: it returns an
-/// empty result at once and never calls a platform channel, opens no stream of
-/// its events and leaves no timer behind.
 class RuntimeBridge {
-  RuntimeBridge({MethodChannel? methods, EventChannel? events});
+  RuntimeBridge({MethodChannel? methods, EventChannel? events})
+    : _methods = methods ?? const MethodChannel('dsh/runtime'),
+      _events = events ?? const EventChannel('dsh/runtime/events');
 
-  /// Closes at once: this build has no runtime events to report.
-  Stream<RuntimeEvent> get events => const Stream<RuntimeEvent>.empty();
+  final MethodChannel _methods;
+  final EventChannel _events;
+  Stream<RuntimeEvent>? _stream;
 
-  Future<RuntimeStatus> status() => Future.value(const RuntimeStatus.unknown());
+  Stream<RuntimeEvent> get events => _stream ??= _events
+      .receiveBroadcastStream()
+      .map((raw) => _parse(raw as Map<Object?, Object?>))
+      .where((e) => e != null)
+      .cast<RuntimeEvent>();
+
+  Future<RuntimeStatus> status() async {
+    final map = await _methods.invokeMapMethod<Object?, Object?>('getStatus');
+    return map == null ? const RuntimeStatus.unknown() : RuntimeStatus.fromMap(map);
+  }
 
   /// Serializes local bundled-skill IO with native rootfs activation/reset. A
   /// retired request can have completed an earlier file commit: no rollback is
@@ -600,13 +612,29 @@ class RuntimeBridge {
     required int? expectedGeneration,
     required String name,
     required Map<String, String> files,
-  }) => Future.value(const ManagedSkillInstallResponse());
+  }) async {
+    final map = await _methods.invokeMapMethod<Object?, Object?>('installManagedSkill', {
+      'requestId': requestId,
+      'expectedRoot': expectedRoot,
+      'expectedToken': expectedToken,
+      'expectedGeneration': expectedGeneration,
+      'name': name,
+      'files': files,
+    });
+    return ManagedSkillInstallResponse(
+      result: map?['result'] as String?,
+      current: map?['current'] == true,
+      reason: map?['reason'] as String?,
+    );
+  }
 
   /// Exact cancellation; the worker retains its slot until physical IO exits.
-  Future<void> cancelManagedSkill(String requestId) => Future.value();
+  Future<void> cancelManagedSkill(String requestId) =>
+      _methods.invokeMethod<void>('cancelManagedSkill', {'requestId': requestId});
 
   /// [dropKept]: give up what a reset kept but cannot be put back.
-  Future<void> install({bool dropKept = false}) => Future.value();
+  Future<void> install({bool dropKept = false}) =>
+      _methods.invokeMethod<void>('install', dropKept ? const {'dropKept': true} : null);
 
   /// [phoneStorage] mounts the phone's shared storage at /sdcard (needs [requestStorage] first).
   /// [mode] null keeps the current mode; [EngineMode.normal] while in safe mode starts the
@@ -617,98 +645,208 @@ class RuntimeBridge {
     bool phoneStorage = false,
     EngineMode? mode,
     bool visualReplies = true,
-  }) => Future.value();
+  }) => _methods.invokeMethod<void>('start', {
+    'env': env,
+    'phoneStorage': phoneStorage,
+    'mode': mode?.name,
+    'visualReplies': visualReplies,
+  });
 
-  Future<LastKnownGood> lastKnownGood() => Future.value(const LastKnownGood.none());
+  Future<LastKnownGood> lastKnownGood() async {
+    final map = await _methods.invokeMapMethod<Object?, Object?>('lastKnownGood');
+    return map == null ? const LastKnownGood.none() : LastKnownGood.fromMap(map);
+  }
 
   /// Puts the main profile's plugin list and settings layer back to the last good run's;
   /// resolves with what changed. Needs the engine stopped (or in safe mode).
-  Future<LastKnownGood> restoreLastKnownGood() => Future.value(const LastKnownGood.none());
+  Future<LastKnownGood> restoreLastKnownGood() async {
+    final map = await _methods.invokeMapMethod<Object?, Object?>('restoreLastKnownGood');
+    return map == null ? const LastKnownGood.none() : LastKnownGood.fromMap({...map, 'available': true});
+  }
 
   /// HarmonyOS: whether this build may schedule system reminders: `granted`,
   /// `denied` or `unsupported`.
-  Future<String?> reminderAccess() => Future.value();
+  Future<String?> reminderAccess() => _methods.invokeMethod<String>('reminderAccess');
 
-  Future<List<SafeHazard>> safePreflight() => Future.value(const <SafeHazard>[]);
+  Future<List<SafeHazard>> safePreflight() async {
+    final list = await _methods.invokeListMethod<Object?>('safePreflight') ?? const [];
+    return [
+      for (final e in list)
+        if (e is Map) SafeHazard.fromMap(e.cast<Object?, Object?>()),
+    ];
+  }
 
   /// Renames the given preflight files to `<name>.off-<time>`; returns the new guest paths.
-  Future<List<String>> moveAside(List<String> paths) => Future.value(const <String>[]);
+  Future<List<String>> moveAside(List<String> paths) async {
+    final list = await _methods.invokeListMethod<Object?>('moveAside', {'paths': paths}) ?? const [];
+    return [
+      for (final e in list)
+        if (e is Map && e['to'] is String) e['to'] as String,
+    ];
+  }
 
-  Future<void> clearFailure() => Future.value();
+  Future<void> clearFailure() => _methods.invokeMethod<void>('clearFailure');
 
-  Future<void> setAutoSafe(bool enabled) => Future.value();
+  Future<void> setAutoSafe(bool enabled) => _methods.invokeMethod<void>('setAutoSafe', {'enabled': enabled});
 
   /// Selects the local workspace index for subsequent starts. Native code
   /// verifies the engine is stopped; this call does not start or stop it.
-  Future<void> setWorkspaceRecovery(bool enabled) => Future.value();
+  Future<void> setWorkspaceRecovery(bool enabled) =>
+      _methods.invokeMethod<void>('setWorkspaceRecovery', {'enabled': enabled});
 
   /// Takes effect on the next start; native code rejects changes while active.
-  Future<void> setDirectEngine(bool enabled) => Future.value();
-  Future<void> setTawcEngine(bool enabled) => Future.value();
+  Future<void> setDirectEngine(bool enabled) => _methods.invokeMethod<void>('setDirectEngine', {'enabled': enabled});
+  Future<void> setTawcEngine(bool enabled) => _methods.invokeMethod<void>('setTawcEngine', {'enabled': enabled});
 
   /// Output around the last failure, tokens masked.
-  Future<List<String>> failureLog() => Future.value(const <String>[]);
+  Future<List<String>> failureLog() async => (await _methods.invokeListMethod<String>('failureLog')) ?? const [];
 
-  Future<StorageAccess> storageStatus() =>
-      Future.value(const StorageAccess(granted: false, permission: false, legacy: false));
+  Future<StorageAccess> storageStatus() async =>
+      StorageAccess.fromMap(await _methods.invokeMapMethod<Object?, Object?>('storageStatus') ?? const {});
 
   /// Shows the system storage permission prompt; resolves with the resulting access.
-  Future<StorageAccess> requestStorage() =>
-      Future.value(const StorageAccess(granted: false, permission: false, legacy: false));
+  Future<StorageAccess> requestStorage() async =>
+      StorageAccess.fromMap(await _methods.invokeMapMethod<Object?, Object?>('requestStorage') ?? const {});
 
   /// Opens Android's "All files access" page for this app (fallback when legacy access is off).
-  Future<bool> openAllFilesAccess() => Future.value(false);
+  Future<bool> openAllFilesAccess() async => await _methods.invokeMethod<bool>('openAllFilesAccess') ?? false;
 
   /// Optional native background protection; old hosts expose no switches.
-  Future<BackgroundProtection?> backgroundProtection() => Future.value();
+  Future<BackgroundProtection?> backgroundProtection() async {
+    try {
+      return BackgroundProtection.fromMap(await _methods.invokeMapMethod<Object?, Object?>('backgroundProtection'));
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   Future<BackgroundProtection?> setBackgroundProtection({
     bool? audioEnabled,
     bool? locationEnabled,
     bool? taskEnabled,
-  }) => Future.value();
+  }) async => BackgroundProtection.fromMap(
+    await _methods.invokeMapMethod<Object?, Object?>('setBackgroundProtection', {
+      'audioEnabled': ?audioEnabled,
+      'locationEnabled': ?locationEnabled,
+      'taskEnabled': ?taskEnabled,
+    }),
+  );
 
   /// Opens the relevant system settings, without assuming permission was granted.
-  Future<bool> openBackgroundProtectionSettings() => Future.value(false);
+  Future<bool> openBackgroundProtectionSettings() async {
+    try {
+      return await _methods.invokeMethod<bool>('openBackgroundProtectionSettings') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   /// Whether Android leaves DSH out of battery optimization; null without the native side.
-  Future<bool?> batteryExempt() => Future.value();
+  Future<bool?> batteryExempt() async {
+    try {
+      return await _methods.invokeMethod<bool>('batteryExempt');
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   /// Asks for the exemption (the system dialog, else the closest settings page); false if none opened.
-  Future<bool?> requestBatteryExempt() => Future.value();
+  Future<bool?> requestBatteryExempt() async {
+    try {
+      return await _methods.invokeMethod<bool>('requestBatteryExempt');
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   /// The phone maker (`vivo`, `xiaomi`, `huawei`, `honor`, `oppo`, `samsung`, null for the
   /// rest) and the app's name as the system settings list it; null without the native side.
-  Future<BackgroundSettingsInfo?> backgroundSettings() => Future.value();
+  Future<BackgroundSettingsInfo?> backgroundSettings() async {
+    try {
+      final map = await _methods.invokeMapMethod<Object?, Object?>('backgroundSettings');
+      if (map == null) return null;
+      return BackgroundSettingsInfo(vendor: map['vendor'] as String?, label: map['label'] as String?);
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   /// Opens the maker's background-running page, else the app's system details page:
   /// `vendor`, `details`, or null when nothing opened.
-  Future<String?> openBackgroundSettings() => Future.value();
+  Future<String?> openBackgroundSettings() async {
+    try {
+      return await _methods.invokeMethod<String>('openBackgroundSettings');
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   /// Opens the maker's page for one of its own switches ([vendorSwitch]: `background`,
   /// `autostart`, `popup`), else the app's system details page: `vendor`, `details`, or null
   /// when nothing opened (also without the native side).
-  Future<String?> openVendorSettings(String vendorSwitch) => Future.value();
+  Future<String?> openVendorSettings(String vendorSwitch) async {
+    try {
+      return await _methods.invokeMethod<String>('openVendorSettings', {'switch': vendorSwitch});
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 
   /// Whether the active network is metered (mobile data); null when unknown or without the
   /// native side.
-  Future<bool?> networkMetered() => Future.value();
+  Future<bool?> networkMetered() async {
+    try {
+      return await _methods.invokeMethod<bool>('networkMetered');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 
-  Future<void> stop() => Future.value();
+  Future<void> stop() => _methods.invokeMethod<void>('stop');
 
   /// HarmonyOS: closes the app and opens it again, the only way to another engine start.
-  Future<void> reopenApp() => Future.value();
+  Future<void> reopenApp() => _methods.invokeMethod<void>('reopenApp');
 
   /// iOS and Android: report a local turn to the native background protection owner.
-  Future<void> setTurnRunning(bool running) => Future.value();
+  Future<void> setTurnRunning(bool running) => _methods.invokeMethod<void>('turnRunning', {'running': running});
 
   /// Deletes the runtime with everything in /root except [keep].
-  Future<void> reset({ResetKeep keep = const ResetKeep()}) => Future.value();
+  Future<void> reset({ResetKeep keep = const ResetKeep()}) => _methods.invokeMethod<void>('reset', {'keep': keep.wire});
 
   /// Explicit HarmonyOS reset intent. Existing uninstall calls keep the old wire.
-  Future<void> resetAndReinstall({ResetKeep keep = const ResetKeep()}) => Future.value();
+  Future<void> resetAndReinstall({ResetKeep keep = const ResetKeep()}) =>
+      _methods.invokeMethod<void>('reset', {'keep': keep.wire, 'reinstall': true});
 
-  Future<List<String>> logs({int lines = 500}) => Future.value(const <String>[]);
+  Future<List<String>> logs({int lines = 500}) async =>
+      (await _methods.invokeListMethod<String>('getLogs', {'lines': lines})) ?? const [];
 
-  Future<RuntimeLogSnapshot> logSnapshot({int lines = 300}) => Future.value(const RuntimeLogSnapshot([], 0));
+  Future<RuntimeLogSnapshot> logSnapshot({int lines = 300}) async {
+    final raw = await _methods.invokeMapMethod<Object?, Object?>('getLogSnapshot', {'lines': lines});
+    return RuntimeLogSnapshot(_logEntries(raw!['entries']), raw['throughSeq'] as int);
+  }
+
+  static RuntimeEvent? _parse(Map<Object?, Object?> raw) {
+    switch (raw['type']) {
+      case 'status':
+        return RuntimeStatusEvent(RuntimeStatus.fromMap(raw['status'] as Map<Object?, Object?>));
+      case 'progress':
+        return RuntimeProgressEvent(
+          step: raw['step'] as String? ?? 'extract',
+          done: (raw['done'] as num?)?.toInt() ?? 0,
+          total: (raw['total'] as num?)?.toInt() ?? 0,
+        );
+      case 'logs':
+        return RuntimeLogsEvent(_logEntries(raw['entries']));
+      case 'notice':
+        final text = raw['text'] as String?;
+        return text == null || text.isEmpty ? null : RuntimeNoticeEvent(text);
+    }
+    return null;
+  }
 }

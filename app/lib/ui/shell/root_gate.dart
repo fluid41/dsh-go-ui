@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../launch/launch_state.dart';
 import '../../launch/startup_trace.dart';
+import '../../runtime/local_footprint.dart';
 import '../../diagnostics/diagnostics_publish.dart';
 import '../../diagnostics/automatic_diagnostics.dart';
 import '../../runtime/runtime_bridge.dart';
@@ -15,19 +16,19 @@ import '../../runtime/runtime_state.dart';
 import '../../share_code/guest_fs.dart';
 import '../../state/android_features.dart';
 import '../../state/app_mode_state.dart';
+import '../../state/engine_control.dart';
 import '../../state/hosts_state.dart';
 import '../../state/notify_state.dart';
 import '../../state/ohos_linux_state.dart';
 import '../../state/onboarding_state.dart';
-import '../../state/remote_endpoint.dart';
 import '../../state/settings_state.dart';
 import '../../state/ui_mode_state.dart';
 import '../../ui_config/ui_skill.dart';
 import '../../usage/usage_stats.dart';
 import '../common/usage_privacy_notice.dart';
-import '../connect/remote_connect_page.dart';
 import '../onboarding/onboarding_flow.dart';
 import '../onboarding/setup_progress.dart';
+import '../remote/remote_screen.dart';
 import '../theme/theme.dart';
 import '../web/mode_home.dart';
 import 'brand_mark.dart';
@@ -35,15 +36,53 @@ import 'usage_upgrade_notice.dart';
 
 /// Where a launch should start, given what is installed and configured.
 ///
-/// This build runs no on-device runtime and talks to a remote DSH Web endpoint,
-/// so there is no first run to walk through: every launch goes straight to the
-/// shell. The arguments stay so the call site keeps its shape.
+/// - First run on this phone, set up while the runtime unpacked
+///   ([OnboardingPrefs.setupStep]) and not over yet → back to that page; the
+///   connection page only while nothing is connected, the waiting page only
+///   while the runtime is not there.
+/// - Runtime mid-install → setup, which carries on.
+/// - The app runs without the runtime ([OnboardingPrefs.localDeclined]: a
+///   remote host instead, or uninstalled) → home.
+/// - Runtime outdated → setup, which upgrades it.
+/// - Runtime missing → setup, which first asks 本机 or 远程主机 (welcome
+///   first on a truly fresh install).
+/// - Runtime ready but nothing to talk to (no DeepSeek key, no custom provider
+///   on the local engine), and the user never chose "稍后设置" → key entry.
+/// - Otherwise → home (`null`).
 OnboardingStep? initialOnboardingStep({
   required RuntimeStatus status,
   required bool hasApiKey,
   required OnboardingPrefs prefs,
   bool hasCustomProvider = false,
 }) {
+  final installedCurrent = status.installedVersion != null && status.installedVersion == status.bundledVersion;
+  final needsRuntime = switch (status.phase) {
+    RuntimePhase.notInstalled || RuntimePhase.installing => true,
+    RuntimePhase.error => !installedCurrent,
+    _ => false,
+  };
+  // Only a first install (nothing older to upgrade) that was not given up for
+  // a remote host.
+  if (prefs.setupStep case final resume?
+      when !prefs.localDeclined && (installedCurrent || status.installedVersion == null)) {
+    final connected = hasApiKey || hasCustomProvider || prefs.keySkipped;
+    return switch (resume) {
+      SetupStep.appearance => OnboardingStep.appearance,
+      SetupStep.access => OnboardingStep.access,
+      SetupStep.connect when !connected => OnboardingStep.apiKey,
+      _ => needsRuntime ? OnboardingStep.finishing : null,
+    };
+  }
+  if (needsRuntime) {
+    // An install that was running when the app went away carries on.
+    if (status.phase == RuntimePhase.installing) return OnboardingStep.runtime;
+    // Runs without it (also after leaving a failed upgrade for a remote host).
+    if (prefs.localDeclined) return null;
+    // An upgrade (an older rootfs exists) skips the welcome and the choice.
+    if (!runtimeStepAsks(status)) return OnboardingStep.runtime;
+    return prefs.welcomeSeen ? OnboardingStep.runtime : OnboardingStep.welcome;
+  }
+  if (!hasApiKey && !hasCustomProvider && !prefs.keySkipped) return OnboardingStep.apiKey;
   return null;
 }
 
@@ -53,7 +92,8 @@ bool runtimeStepAsks(RuntimeStatus status) =>
     status.installedVersion == null && status.phase != RuntimePhase.installing;
 
 /// App root: waits for settings and the native runtime to report in, then shows
-/// onboarding or the home shell.
+/// onboarding or the home shell, and auto-starts the local engine once per launch
+/// (设置 › 引擎 › 打开 App 时自动启动).
 class RootGate extends ConsumerStatefulWidget {
   const RootGate({super.key, this.home});
 
@@ -72,6 +112,7 @@ class _RootGateState extends ConsumerState<RootGate> {
   bool _publishedDiagnostics = false;
   bool _launchReady = false;
   OnboardingStep? _step;
+  bool _autoStartDone = false;
   void Function(UsageOutcome, {UsageOperation? actual})? _setupUsage;
 
   void _observeSetup(UsageOperation kind) {
@@ -82,9 +123,17 @@ class _RootGateState extends ConsumerState<RootGate> {
   /// The setup step asks 本机 or 远程主机 first ([runtimeStepAsks]).
   bool _chooseRuntime = false;
 
+  /// The host list is open over the setup step.
+  bool _pickingRemote = false;
+
   /// First run on this phone, setting up while the runtime unpacks
   /// (docs/design/onboarding-parallel-setup.md).
   bool _beside = false;
+
+  /// The engine was asked to start for it, once.
+  bool _besideEngine = false;
+
+  ProviderContainer get _container => ProviderScope.containerOf(context, listen: false);
 
   void _goTo(OnboardingStep? step) {
     if (!mounted) return;
@@ -96,6 +145,9 @@ class _RootGateState extends ConsumerState<RootGate> {
   }
 
   void _afterRuntime() {
+    // Boot DSH in the background while the user deals with the key.
+    _autoStartDone = true;
+    unawaited(EngineControl.ensureStarted(_container));
     final settings = ref.read(settingsProvider);
     final prefs = ref.read(onboardingPrefsProvider);
     _goTo(settings.hasModelAccess || prefs.keySkipped ? null : OnboardingStep.apiKey);
@@ -103,6 +155,8 @@ class _RootGateState extends ConsumerState<RootGate> {
 
   void _afterKey() {
     if (_beside) return _finishBeside();
+    _autoStartDone = true;
+    unawaited(EngineControl.ensureStarted(_container));
     _goTo(null);
   }
 
@@ -118,6 +172,15 @@ class _RootGateState extends ConsumerState<RootGate> {
     // Android 13 asks about notifications once the channels exist: now, as the
     // unpack (and its notification) starts, not over a later step.
     unawaited(ref.read(notifyChannelProvider).status().then<void>((_) {}, onError: (_) {}));
+  }
+
+  /// The engine for the sign-in (and a custom provider's save), as soon as
+  /// the runtime is there.
+  void _startEngineBeside() {
+    if (_besideEngine) return;
+    _besideEngine = true;
+    _autoStartDone = true;
+    unawaited(EngineControl.ensureStarted(_container));
   }
 
   /// 「本机」: unpack in the background, set up meanwhile.
@@ -149,12 +212,14 @@ class _RootGateState extends ConsumerState<RootGate> {
       _goTo(OnboardingStep.finishing);
       return;
     }
+    _startEngineBeside();
     _leaveBeside();
     _goTo(null);
   }
 
   /// The unpack the waiting page showed is done.
   void _afterFinishing() {
+    _startEngineBeside();
     _leaveBeside();
     final settings = ref.read(settingsProvider);
     final prefs = ref.read(onboardingPrefsProvider);
@@ -166,6 +231,32 @@ class _RootGateState extends ConsumerState<RootGate> {
     unawaited(_prefs.setSetupStep(null));
   }
 
+  /// 「远程主机」: the host list over the setup step. Picking a host there
+  /// (it closes itself) finishes first run without the runtime; coming back
+  /// without one returns to the choice.
+  Future<void> _useRemote() async {
+    if (_pickingRemote) return;
+    _pickingRemote = true;
+    _observeSetup(UsageOperation.onboardingRemote);
+    try {
+      await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const RemoteScreen()));
+    } finally {
+      _pickingRemote = false;
+    }
+    if (!mounted || ref.read(activeHostProvider).isLocal) {
+      _setupUsage?.call(UsageOutcome.cancelled);
+      _setupUsage = null;
+      return;
+    }
+    if (_beside) _leaveBeside();
+    await ref.read(onboardingPrefsProvider.notifier).setLocalDeclined(true);
+    // What installing does on the other path: Android 13 asks about
+    // notifications once the channels exist, before the first reply lands.
+    unawaited(ref.read(notifyChannelProvider).status().then<void>((_) {}, onError: (_) {}));
+    _autoStartDone = true;
+    _goTo(null);
+  }
+
   /// 「和角色聊天」: 酒馆 talks to the model itself, so it needs neither the
   /// runtime nor a key before the first message (it asks then). The app runs
   /// without the runtime, as on a remote host, until 工作 installs it; every
@@ -175,6 +266,7 @@ class _RootGateState extends ConsumerState<RootGate> {
     if (_beside) _leaveBeside();
     unawaited(ref.read(appModeProvider.notifier).setStartup(AppMode.tavern));
     unawaited(_prefs.setLocalDeclined(true));
+    _autoStartDone = true;
     _goTo(null);
   }
 
@@ -188,9 +280,22 @@ class _RootGateState extends ConsumerState<RootGate> {
     });
   }
 
+  void _maybeAutoStart() {
+    if (_autoStartDone) return;
+    _autoStartDone = true;
+    final settings = ref.read(settingsProvider);
+    if (!settings.autoStartLocal) return;
+    final status = ref.read(localRuntimeProvider).status;
+    // After repeated crashes with automatic safe mode off, the failure card
+    // waits for the user instead of starting again.
+    if (EngineControl.startsAtLaunch(status)) {
+      unawaited(ref.read(localRuntimeProvider.notifier).start());
+    }
+  }
+
   /// Back to first run's set-up-beside-the-unpack after the app went away:
   /// an unpack that died with the process starts again (from scratch, as
-  /// Android always does).
+  /// Android always does); one that is done gets the engine going.
   void _resumeBeside(SetupStep? saved, RuntimeStatus status) {
     if (saved == null) return;
     _beside = switch (_step) {
@@ -204,6 +309,8 @@ class _RootGateState extends ConsumerState<RootGate> {
       switch (setupRuntimeOf(status)) {
         case SetupRuntime.absent:
           _startUnpack();
+        case SetupRuntime.ready when _step != OnboardingStep.finishing:
+          _startEngineBeside();
         case _:
       }
     });
@@ -215,10 +322,6 @@ class _RootGateState extends ConsumerState<RootGate> {
     final settings = ref.watch(settingsProvider);
     final runtime = ref.watch(localRuntimeProvider.select((s) => (status: s.status, loaded: s.loaded)));
     final prefs = ref.watch(onboardingPrefsProvider);
-    // 连接远程主机:还没有地址时先显示填地址的一页
-    // (ui/connect/remote_connect_page.dart)。它 save() 之后地址出现,这个 watch
-    // 就把人换回首页,那一页不用自己跳。
-    final hasEndpoint = ref.watch(remoteEndpointProvider.select((endpoint) => endpoint.hasBaseUri));
     // Pre-warm the stored UI mode (native / web) alongside settings & runtime
     // so ModeHome does not flash an extra blank AppBackdrop after _Splash.
     final uiModeLoaded = widget.home != null || ref.watch(uiModeProvider.select((m) => m.loaded));
@@ -236,6 +339,13 @@ class _RootGateState extends ConsumerState<RootGate> {
           !ref.read(onboardingPrefsProvider).localDeclined) {
         _chooseRuntime = false;
         _goTo(OnboardingStep.runtime);
+      }
+    });
+    // Setting up beside the unpack: the engine starts the moment the runtime
+    // is there (the waiting page goes on by itself and starts it then).
+    ref.listen(setupRuntimeProvider, (prev, next) {
+      if (_beside && next == SetupRuntime.ready && prev != SetupRuntime.ready && _step != OnboardingStep.finishing) {
+        _startEngineBeside();
       }
     });
     // Each start of the on-device engine writes the bundled skills (dsh-go-ui,
@@ -259,9 +369,6 @@ class _RootGateState extends ConsumerState<RootGate> {
     if (runtime.status.phase == RuntimePhase.running) _publishDiagnostics();
 
     final Widget child;
-    // Which page is up, for the switcher at the end: 连接页 and 首页 are different
-    // pages, so they must not share a key or the swap would not cross-fade.
-    final String childKey;
     final pendingStep = _decided
         ? _step
         : (settings.loaded && runtime.loaded && prefs.loaded
@@ -278,12 +385,13 @@ class _RootGateState extends ConsumerState<RootGate> {
         'waiting: settings ${settings.loaded}, engine ${runtime.loaded}, setup ${prefs.loaded}, uiMode $uiModeLoaded',
       );
       child = const _Splash();
-      childKey = 'splash';
     } else {
       if (!_decided) {
         _decided = true;
         _step = pendingStep;
         _chooseRuntime = runtimeStepAsks(runtime.status);
+        // The choice shows what installing costs: read it before it opens.
+        if (_chooseRuntime && _step != null) ref.read(localFootprintProvider);
         _resumeBeside(prefs.setupStep, runtime.status);
       }
       if (_step case final step?) {
@@ -296,6 +404,7 @@ class _RootGateState extends ConsumerState<RootGate> {
           onAppearanceDone: _afterAppearance,
           onAccessDone: _afterAccess,
           onFinished: _afterFinishing,
+          onRemote: _useRemote,
           onWelcomeDone: () {
             unawaited(ref.read(onboardingPrefsProvider.notifier).markWelcomeSeen());
             _chooseRuntime = runtimeStepAsks(ref.read(localRuntimeProvider).status);
@@ -304,15 +413,13 @@ class _RootGateState extends ConsumerState<RootGate> {
           onRuntimeDone: _afterRuntime,
           onKeyDone: _afterKey,
         );
-        childKey = 'onboarding';
-      } else if (!hasEndpoint) {
-        child = const RemoteConnectPage();
-        childKey = 'connect';
       } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _maybeAutoStart();
+        });
         // The native shell or the web page, by 界面 (ui_mode_state.dart); an
         // install from before usage statistics is told about them there, once.
         child = UsageUpgradeNotice(child: widget.home ?? const ModeHome());
-        childKey = 'home';
       }
     }
     if (child is! _Splash && !_launchReady) {
@@ -330,7 +437,7 @@ class _RootGateState extends ConsumerState<RootGate> {
       switchInCurve: AppMotion.enter,
       switchOutCurve: AppMotion.exit,
       child: KeyedSubtree(
-        key: ValueKey(childKey),
+        key: ValueKey(child is _Splash ? 'splash' : (_step == null ? 'home' : 'onboarding')),
         child: child,
       ),
     );

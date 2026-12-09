@@ -73,11 +73,12 @@ class _SystemAccessPageState extends ConsumerState<SystemAccessPage> {
         if (readings != null)
           for (final feature in accessFeaturesFor(os))
             if ([
-                  for (final item in accessItemsFor(feature))
+                  for (final item in accessItemsFor(feature, readings.vendor))
                     if (accessStateOf(item, readings, visited) case final state?)
                       AccessItemTile(
                         item: item,
                         state: state,
+                        vendor: readings.vendor,
                         onTap: () => unawaited(openAccessItem(context, item)),
                       ),
                 ]

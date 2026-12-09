@@ -35,10 +35,10 @@ class _AccessStepPageState extends ConsumerState<AccessStepPage> {
   Future<void> _walked() async {
     if (_walkedOnce) return;
     _walkedOnce = true;
-    await ref.read(accessReadingsProvider.notifier).refresh();
+    final readings = await ref.read(accessReadingsProvider.notifier).refresh();
     if (!mounted) return;
-    // Nothing to sum up: the picks ask the phone for nothing it can't read.
-    if (accessWalk(ref.read(accessSetupProvider).features ?? const {}).isEmpty) return _finish();
+    // Nothing to sum up: 系统操作 alone asks the phone for nothing.
+    if (accessWalk(ref.read(accessSetupProvider).features ?? const {}, readings.vendor).isEmpty) return _finish();
     setState(() => _summary = true);
   }
 
@@ -82,13 +82,14 @@ class _AccessStepPageState extends ConsumerState<AccessStepPage> {
       // The pick needs nothing from the phone (mobile data, if known, shows when read).
       page = AccessPickPage(
         key: const ValueKey('pick'),
-        onPicked: (picked) => unawaited(ref.read(accessSetupProvider.notifier).choose(picked)),
+        onPicked: (picked, phoneMode) =>
+            unawaited(ref.read(accessSetupProvider.notifier).choose(picked, phoneMode: phoneMode)),
         onSkip: widget.onDone,
       );
     } else if (features == null || readings == null) {
       page = const OnboardingScaffold(key: ValueKey('loading'), children: [SizedBox.shrink()]);
     } else {
-      final items = accessWalk(features);
+      final items = accessWalk(features, readings.vendor);
       page = _summary
           ? AccessSummaryPage(
               key: const ValueKey('summary'),
@@ -99,6 +100,7 @@ class _AccessStepPageState extends ConsumerState<AccessStepPage> {
           : AccessWalk(
               key: const ValueKey('walk'),
               items: items,
+              vendor: readings.vendor,
               skipped: setup.skipped,
               onSkip: (item) => unawaited(ref.read(accessSetupProvider.notifier).skip(item)),
               onDone: () => unawaited(_walked()),

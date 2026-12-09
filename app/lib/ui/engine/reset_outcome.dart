@@ -16,7 +16,7 @@ import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart';
 import '../common/app_dialog.dart';
 import '../common/brief_notice.dart';
-import '../common/note_callout.dart';
+import '../phone/phone_widgets.dart';
 
 /// What the last process knew about the reset it asked for.
 const _receiptKey = 'engine_reset_receipt';
@@ -110,7 +110,7 @@ class ResetPendingNote extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
-    return NoteCallout(
+    return PhoneNote(
       tone: NoteTone.warn,
       title: l10n.harmonyResetPendingTitle,
       text: l10n.harmonyResetPendingBody,

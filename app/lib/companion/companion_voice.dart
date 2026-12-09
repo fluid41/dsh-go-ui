@@ -17,10 +17,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import '../phone/phone_channel.dart';
 import '../speech/deepseek_speech.dart';
 import '../speech/speech_audio.dart';
 import '../speech/speech_out.dart';
 import '../state/android_features.dart';
+import 'companion_agent_phone_tools.dart' show companionPhoneWindow;
 import 'companion_voice_source.dart';
 
 enum CompanionVoiceEventType {
@@ -862,4 +864,27 @@ class CompanionPhoneLines {
     final line = words.substring(visiblePrefix == null ? lineStart : min(visiblePrefix, lineStart)).trim();
     return (line: line, say: say);
   }
+}
+
+/// Each time the person stops her phone work from outside her room (the
+/// island, the pill, the notification): a task of hers seen running, now
+/// stopped by them. Her voice stops with it.
+/// A local Full room's native tools retain the Host session ID.
+Stream<void> companionPhoneUserStops(Stream<PhoneStatus> statuses, {String? Function()? fullSessionId}) {
+  final running = <(String, int?)>{};
+  return statuses.expand((status) {
+    var stopped = false;
+    for (final task in status.tasks) {
+      final id = task.sessionId;
+      if (id == null || (companionPhoneWindow(id) == null && id != fullSessionId?.call())) continue;
+      // A stopped old task can remain beside a new one in the same Full session.
+      final key = (id, task.id);
+      if (!task.stopped) {
+        running.add(key);
+      } else if (running.remove(key) && task.stopSource == 'USER') {
+        stopped = true;
+      }
+    }
+    return [if (stopped) null];
+  });
 }

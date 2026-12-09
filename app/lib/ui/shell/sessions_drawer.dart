@@ -40,6 +40,7 @@ import '../onboarding/local_install.dart';
 import '../modes/mode_switch.dart';
 import '../remote/host_status.dart';
 import '../remote/host_switcher.dart' show showHostSheet;
+import '../remote/network_details_sheet.dart' show showRemoteNetworkDetails;
 import '../safe_mode/engine_failure_card.dart';
 import '../safe_mode/safe_mode_banner.dart';
 import '../share/share_entry.dart';
@@ -910,7 +911,7 @@ class _RemoteEmptyState extends ConsumerWidget {
     final l10n = context.l10n;
     final name = ref.watch(hostNameProvider(host)) ?? l10n.commonRemoteHost;
     final status = ref.watch(hostLinkStatusProvider(host)).value ?? HostLinkStatus.idle;
-    void retry() => ref.invalidate(localConnectionProvider);
+    void retry() => ref.read(remoteConnectionProvider(host).notifier).retry();
     final view = switch (status.phase) {
       HostLinkPhase.connected => EmptyView(
         compact: true,
@@ -999,7 +1000,7 @@ class IdentityBar extends ConsumerWidget {
                 IconButton(
                   key: const ValueKey('identity-host-details'),
                   tooltip: host.isLocal ? l10n.phoneEngineTitle : l10n.remoteNetworkDetails,
-                  onPressed: host.isLocal ? onLocalDetails : null,
+                  onPressed: host.isLocal ? onLocalDetails : () => showRemoteNetworkDetails(context, host),
                   padding: const EdgeInsets.all(4),
                   constraints: const BoxConstraints.tightFor(width: keySize, height: keySize),
                   style: IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap),

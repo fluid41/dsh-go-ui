@@ -30,6 +30,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../companion/companion_state.dart' show companionSessionFilterProvider, companionSessionsProvider;
+import '../../l10n/l10n.dart';
 import '../../links/app_links.dart';
 import '../../links/launcher_entries.dart';
 import '../../links/share_intake.dart';
@@ -38,6 +39,7 @@ import '../../state/attachments.dart';
 import '../../state/compose_inbox.dart';
 import '../../state/draft_store.dart';
 import '../../state/hosts_state.dart';
+import '../../state/phone_skill_draft_target.dart';
 import '../../state/sessions_state.dart';
 import '../common/discard_guard.dart';
 import '../companion/companion_page.dart';
@@ -179,6 +181,18 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         if (mounted) await _compose(request);
       case OpenChatEntry(:final host, :final sessionId, :final draftId):
         if (!await _showChat(current: current) || !current()) return;
+        if (host.kind == HostKind.ssh) {
+          final selection = ref.read(currentSessionProvider.notifier).selectionRevision;
+          await ref.read(hostsProvider.notifier).ready;
+          if (!mounted || generation != _entryGeneration) return;
+          if (ref.read(currentSessionProvider.notifier).selectionRevision != selection) return;
+          final hosts = ref.read(hostsProvider);
+          if (hosts.sshById(host.id) == null) {
+            final problem = hosts.loaded ? appL10n.shellChatGone : appL10n.commonFailedTryAgain;
+            ref.read(composeInboxProvider.notifier).push(ComposeRequest(problems: [problem]));
+            return;
+          }
+        }
         // Always select the host: it also stops a pending restore of the last
         // one from switching away on a cold start (as notification taps do).
         if (draftId != null && !ref.read(activeHostProvider).isLocal && ref.read(currentSessionProvider) != null) {
@@ -191,6 +205,9 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         }
         ref.read(activeHostProvider.notifier).select(host);
         ref.read(currentSessionProvider.notifier).select(sessionId);
+        if (draftId != null || ref.exists(phoneSkillDraftTargetProvider)) {
+          ref.read(phoneSkillDraftTargetProvider.notifier).open(sessionId, draftId);
+        }
       case OpenCompanionTaskEntry(:final taskId, :final taskRev):
         await _untilResumed();
         if (mounted) {

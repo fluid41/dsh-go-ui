@@ -21,9 +21,9 @@ import '../../state/connection_state.dart';
 import '../../state/hosts_state.dart';
 import '../common/app_sheet.dart';
 import '../common/sheet_title_bar.dart';
-import '../connect/remote_connect_page.dart';
 import '../remote/host_status.dart';
 import '../remote/host_switcher.dart';
+import '../remote/remote_screen.dart';
 import '../settings/settings_screen.dart';
 import '../settings/settings_widgets.dart';
 import '../shell/brand_mark.dart';
@@ -156,7 +156,7 @@ class _HandleSheet extends ConsumerWidget {
                 value: Text(name),
                 onTap: () {
                   navigator.pop();
-                  unawaited(showHostSheet(navigator.context, onManage: () => push(const RemoteConnectPage())));
+                  unawaited(showHostSheet(navigator.context, onManage: () => push(const RemoteScreen())));
                 },
               ),
             ],

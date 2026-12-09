@@ -175,10 +175,11 @@ class AccessFeatureRow extends StatelessWidget {
 /// An item with where it stands: 已开启 / 未开启 / 已去设置 / 去设置. Opens its
 /// step unless it is on.
 class AccessItemTile extends StatelessWidget {
-  const AccessItemTile({super.key, required this.item, required this.state, this.onTap});
+  const AccessItemTile({super.key, required this.item, required this.state, this.vendor, this.onTap});
 
   final AccessItem item;
   final AccessState state;
+  final String? vendor;
   final VoidCallback? onTap;
 
   @override
@@ -188,7 +189,7 @@ class AccessItemTile extends StatelessWidget {
       key: ValueKey('access-item-${item.name}'),
       icon: item.icon,
       tinted: false,
-      title: item.title(l10n),
+      title: item.title(l10n, vendor: vendor),
       value: Text(
         state.label(l10n),
         style: state == AccessState.off ? TextStyle(color: DshColors.of(context).warning) : null,

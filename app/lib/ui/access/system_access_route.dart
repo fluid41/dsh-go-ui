@@ -26,6 +26,7 @@ class AccessItemPage extends ConsumerWidget {
     final navigator = Navigator.of(context);
     return AccessWalk(
       items: [item],
+      revisit: true,
       leading: GlassIconButton(
         icon: AppIcons.back,
         tooltip: context.l10n.commonBack,

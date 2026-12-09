@@ -58,6 +58,7 @@ import '../../state/connection_state.dart';
 import '../../state/easter_egg_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/models_state.dart';
+import '../../state/phone_state.dart' show phoneChannelProvider, phoneProvider;
 import '../../state/sessions_state.dart';
 import '../../state/settings_state.dart';
 import '../../state/voice_model_state.dart';
@@ -233,6 +234,14 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   int _bindingEpoch = 0;
   late bool _boundLight;
   String? get _sessionId => ref.read(companionSessionsProvider.notifier).ofCharacter(ref.read(activeHostProvider), _characterSourceKey)?.sessionId;
+  /// The Full room's own session when its phone tools run on this phone
+  /// (Android with the local engine); their stops are hers too.
+  String? get _localFullSessionId =>
+      !_light &&
+          ref.read(operatingSystemProvider) == 'android' &&
+          ref.read(activeConnectionProvider).value?.isLocal == true
+      ? _sessionId
+      : null;
   bool _sending = false;
   bool _running = false;
   bool _needsAttention = false;
@@ -369,6 +378,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
   // Phone steps of the current reply seen so far, and, while she is on the
   // phone, a stop from the island or pill that also stops her voice.
   int _phoneSteps = 0;
+  StreamSubscription<void>? _phoneStops;
   bool _replyClearedWidget = false;
 
   // Her invitation to rest (Pro C451/C452): the installation's owner decides,
@@ -656,6 +666,7 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     unawaited(_muxStates?.cancel());
     _signals.leave();
     unawaited(_ttsEvents?.cancel());
+    unawaited(_phoneStops?.cancel());
     _voiceNoticeTimer?.cancel();
     _agentPillTimer?.cancel();
     _voice.removeListener(_voiceChanged);
@@ -1686,6 +1697,20 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     return true;
   }
 
+  /// While she works on the phone, the person stopping it from the island or
+  /// pill (the room is often behind another app then) stops her voice too.
+  void _watchPhoneStops(bool onPhone) {
+    if (onPhone) {
+      _phoneStops ??= companionPhoneUserStops(
+        ref.read(phoneChannelProvider).statusChanges,
+        fullSessionId: () => _localFullSessionId,
+      ).listen((_) => _hush());
+    } else if (_phoneStops != null) {
+      unawaited(_phoneStops!.cancel());
+      _phoneStops = null;
+    }
+  }
+
   /// She stops talking at once: the person is typing, talking, stopping her or leaving.
   void _hush() {
     if (_ttsPending.isEmpty) return;
@@ -2217,6 +2242,8 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     _bindingEpoch++;
     _greetingPending = true;
     _hush();
+    // A stop of the old room's phone work must not silence the new one.
+    _watchPhoneStops(false);
     if (_voice.active) unawaited(_voice.cancel());
     _bubbleTimer?.cancel();
     _settleTimer?.cancel();
@@ -2299,6 +2326,10 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
     // She starts a phone step: what she said before it is a whole line.
     final stepped = steps > _phoneSteps;
     _phoneSteps = steps;
+    // Once her phone work starts this room keeps watching it: the person's stop
+    // and the end of her reply arrive in either order.
+    if (running && (steps > 0 || _localFullSessionId != null)) _watchPhoneStops(true);
+
     var stream = _replyStream;
     // A retry gets a new replyId, even for the same user line.
     if (stream == null || stream.user != user || !identical(stream.moves, _moves)) {
@@ -3437,9 +3468,14 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
             }
           }
           final lifecycle = AppLifecycleListener(onResume: refreshAccess);
+          final service = ref.listenManual(
+            phoneProvider.select((value) => value.status.a11y.serviceConnected),
+            (_, _) => refreshAccess(),
+          );
           // A navigator can dispose the route without popping it.
           unawaited(route.completed.then((_) {
             lifecycle.dispose();
+            service.close();
           }));
         },
         builder: (sheet) => ValueListenableBuilder<Map<String, Object?>>(
@@ -3495,6 +3531,12 @@ class _CompanionPageState extends ConsumerState<CompanionPage>
                             ),
                           ),
                         if (enabled && !canSee) ...[
+                          SettingsTile(
+                            tinted: false,
+                            title: l10n.companionScreenOpenAccessibility,
+                            subtitle: l10n.companionScreenOpenAccessibilityHint,
+                            onTap: () => unawaited(ref.read(phoneProvider.notifier).openAccessibilitySettings()),
+                          ),
                           SettingsTile(
                             tinted: false,
                             title: l10n.companionScreenAllowProjection,

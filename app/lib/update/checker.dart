@@ -57,10 +57,6 @@ class UpdateChecker {
   static const _timeout = Duration(seconds: 12);
 
   Future<CheckResult> check({String? preferred}) async {
-    // This build publishes no releases: the update feed belongs to upstream
-    // DSH Go, and offering its APK would install a different app.
-    return const CheckFailed(CheckFailure.noRelease, attempts: []);
-    // ignore: dead_code
     final endpoints = sources.metadataEndpoints(preferred: preferred);
     final attempts = <(String, CheckFailure)>[];
     CheckFound? latest;
