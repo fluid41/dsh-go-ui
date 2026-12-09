@@ -362,7 +362,7 @@ index 0000000..533680f
 +  }
 +}
 diff --git a/app/lib/state/connection_state.dart b/app/lib/state/connection_state.dart
-index 04d52cd..712a6a9 100644
+index 04d52cd..a7eeecc 100644
 --- a/app/lib/state/connection_state.dart
 +++ b/app/lib/state/connection_state.dart
 @@ -1,5 +1,6 @@
@@ -380,7 +380,7 @@ index 04d52cd..712a6a9 100644
  import 'settings_state.dart';
  
  /// A connected DSH host: the on-device engine, an SSH host or a relay device.
-@@ -199,12 +201,156 @@ final sshLinkFactoryProvider = Provider<SshLinkFactory>(
+@@ -199,12 +201,161 @@ final sshLinkFactoryProvider = Provider<SshLinkFactory>(
    },
  );
  
@@ -440,6 +440,11 @@ index 04d52cd..712a6a9 100644
 +      return null;
 +    }
 +    r.onDispose(() => unawaited(client.close()));
++    // The catalog's wire name depends on this Host's generation and the client
++    // settles it on the first read. Ask while the connect step is up, so no
++    // picker waits for that probe (and shows its empty state) mid-flight; a
++    // failure here is the picker's own read to report.
++    client.listModels().ignore();
 +
 +    var name = r.read(hostNameProvider(host));
 +
@@ -537,7 +542,7 @@ index 04d52cd..712a6a9 100644
      case HostKind.ssh:
        // Reconnect only for changes that matter to the session (not a rename
        // or a freshly pinned key).
-@@ -286,6 +432,16 @@ void _observeRemoteLink(Ref ref, HostLink link, HostKind kind) {
+@@ -286,6 +437,16 @@ void _observeRemoteLink(Ref ref, HostLink link, HostKind kind) {
  
  /// Status of a host's link for the UI (idle for 本机).
  final hostLinkStatusProvider = StreamProvider.autoDispose.family<HostLinkStatus, HostRef>((ref, host) {
@@ -554,7 +559,7 @@ index 04d52cd..712a6a9 100644
    final link = ref.watch(hostLinkProvider(host));
    if (link == null) return Stream.value(HostLinkStatus.idle);
    return Stream.multi((controller) {
-@@ -303,6 +459,7 @@ final hostNameProvider = Provider.autoDispose.family<String?, HostRef>((ref, hos
+@@ -303,6 +464,7 @@ final hostNameProvider = Provider.autoDispose.family<String?, HostRef>((ref, hos
      HostKind.local => appL10n.commonThisPhone,
      HostKind.ssh => ref.watch(hostsProvider.select((s) => s.sshById(host.id)?.name)),
      HostKind.relay => ref.watch(relayAccountProvider.select((a) => a.value?.hostById(host.id)?.name)) ?? host.name,
@@ -562,7 +567,7 @@ index 04d52cd..712a6a9 100644
    };
  });
  
-@@ -370,6 +527,11 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
+@@ -370,6 +532,11 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
        unawaited(ref.read(hostsProvider.notifier).ready);
        return;
      }
@@ -574,7 +579,7 @@ index 04d52cd..712a6a9 100644
      final link = ref.read(hostLinkProvider(host));
      if (link == null) return;
      final phase = link.status.phase;
-@@ -608,5 +770,11 @@ AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
+@@ -608,5 +775,11 @@ AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
        return ref.watch(remoteConnectionProvider(host));
      case HostKind.relay:
        return ref.watch(remoteConnectionProvider(host));
@@ -2299,10 +2304,15 @@ index 1aafa1e..da9b996 100644
      final first = parts.first;
      final eq = first.indexOf('=');
 diff --git a/packages/dsh_client/lib/src/session_api.dart b/packages/dsh_client/lib/src/session_api.dart
-index b9d8896..cdf4163 100644
+index b9d8896..c451763 100644
 --- a/packages/dsh_client/lib/src/session_api.dart
 +++ b/packages/dsh_client/lib/src/session_api.dart
-@@ -745,9 +745,25 @@ class DshClient {
+@@ -741,13 +741,65 @@ class DshClient {
+   // ---------------------------------------------------------------------------
+   // Models, permissions and provider keys
+ 
+-  /// `session/modelCatalog`: providers, models, reasoning efforts, default.
++  /// The Host's model catalog: providers, models, reasoning efforts, default.
    Future<ModelCatalog> listModels() async {
      final read = tryBackgroundListRead(BackgroundListKind.models);
      if (read != null) return (await read) as ModelCatalog;
@@ -2310,16 +2320,52 @@ index b9d8896..cdf4163 100644
 +    return ModelCatalog.fromJson(await _modelCatalog());
    }
  
-+  /// Names the catalog endpoint by Host generation: this client targets
-+  /// `session/modelCatalog`, and newer Hosts moved it to
-+  /// `models/catalog`, where the old name answers 404.
++  /// Wire names of the catalog, oldest first: 0.2.3 renamed
++  /// `session/modelCatalog` to `models/catalog`, and answers 404 for the old
++  /// name.
++  static const _catalogEndpoints = ['session/modelCatalog', 'models/catalog'];
++
++  /// The name this connection settled on; null until [_probeCatalog] answers.
++  String? _catalogEndpoint;
++
++  /// The name resolution in flight, shared by every reader that asks while it
++  /// runs. Cleared when it settles; the winner stays in [_catalogEndpoint].
++  Future<Object?>? _catalogProbe;
++
++  /// Reads the catalog from the name this Host serves it at. Credential and
++  /// adapter changes re-read the catalog, so the name is settled once rather
++  /// than retried: a 404 round trip on each read kept the picker's empty
++  /// state on screen instead of its list.
 +  Future<Object?> _modelCatalog() async {
++    final endpoint = _catalogEndpoint;
++    if (endpoint == null) return _probeCatalog();
 +    try {
-+      return await rpc.call('session/modelCatalog').timeout(_catalogTimeout);
++      return await rpc.call(endpoint, const {}, _catalogTimeout);
 +    } on DshHttpException catch (error) {
 +      if (error.statusCode != 404) rethrow;
-+      return rpc.call('models/catalog').timeout(_catalogTimeout);
++      // A Host upgraded under this connection serves another name now.
++      _catalogEndpoint = null;
++      return _probeCatalog();
 +    }
++  }
++
++  Future<Object?> _probeCatalog() =>
++      _catalogProbe ??= _probeCatalogNames().whenComplete(() => _catalogProbe = null);
++
++  Future<Object?> _probeCatalogNames() async {
++    for (final endpoint in _catalogEndpoints) {
++      try {
++        final value = await rpc.call(endpoint, const {}, _catalogTimeout);
++        _catalogEndpoint = endpoint;
++        return value;
++      } on DshHttpException catch (error) {
++        if (error.statusCode != 404) rethrow;
++      }
++    }
++    throw const DshRemoteException(
++      'models/catalog-missing',
++      'This Host answers neither session/modelCatalog nor models/catalog',
++    );
 +  }
 +
 +  /// Bounded so a Host that stalls on one provider cannot leave the picker
