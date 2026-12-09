@@ -1,0 +1,42 @@
+diff --git a/app/android/app/build.gradle.kts b/app/android/app/build.gradle.kts
+index 4582189..df8691e 100644
+--- a/app/android/app/build.gradle.kts
++++ b/app/android/app/build.gradle.kts
+@@ -117,12 +117,12 @@ android {
+     }
+ 
+     defaultConfig {
+-        applicationId = "io.github.ccch1mneyyy.dsh_app"
++        applicationId = "io.github.fluid41.dshui"
+         if (variantSuffix.isNotEmpty()) applicationIdSuffix = variantSuffix
+         manifestPlaceholders["appLabel"] = when {
+             runBuild -> "DSH Run"
+             sideBuild -> "DSH Go 测试"
+-            else -> "DSH Go"
++            else -> "DSH UI"
+         }
+         // java.nio.file (symlinks while unpacking the rootfs) needs API 26.
+         minSdk = 26
+diff --git a/app/android/gradle/wrapper/gradle-wrapper.properties b/app/android/gradle/wrapper/gradle-wrapper.properties
+index f8deb6c..bdc0141 100644
+--- a/app/android/gradle/wrapper/gradle-wrapper.properties
++++ b/app/android/gradle/wrapper/gradle-wrapper.properties
+@@ -2,4 +2,4 @@ distributionBase=GRADLE_USER_HOME
+ distributionPath=wrapper/dists
+ zipStoreBase=GRADLE_USER_HOME
+ zipStorePath=wrapper/dists
+-distributionUrl=https\://mirrors.cloud.tencent.com/gradle/gradle-9.3.1-all.zip
++distributionUrl=https\://services.gradle.org/distributions/gradle-9.3.1-bin.zip
+diff --git a/app/android/settings.gradle.kts b/app/android/settings.gradle.kts
+index 70ea5e3..93aa851 100644
+--- a/app/android/settings.gradle.kts
++++ b/app/android/settings.gradle.kts
+@@ -25,7 +25,7 @@ pluginManagement {
+ 
+ plugins {
+     id("dev.flutter.flutter-plugin-loader") version "1.0.0"
+-    id("com.android.application") version "9.1.0" apply false
++    id("com.android.application") version "9.1.1" apply false
+     id("org.jetbrains.kotlin.android") version "2.4.0" apply false
+ }
+ 
