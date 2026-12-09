@@ -48,10 +48,10 @@ index b1902f2..7269e89 100644
    // and shader warmups defer until after the first frame / launch settles.
 diff --git a/app/lib/remote/url/pairing_client.dart b/app/lib/remote/url/pairing_client.dart
 new file mode 100644
-index 0000000..f1c7624
+index 0000000..adfd0a7
 --- /dev/null
 +++ b/app/lib/remote/url/pairing_client.dart
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,209 @@
 +// DSH 匿名配对(device pairing)的客户端:手机在网页版登录页上看到的就是这套流程。
 +//
 +// 三条公开 POST 路由都相对应用目录解析(`https://host:port/` → `pairing/request`),
@@ -224,14 +224,20 @@ index 0000000..f1c7624
 +    );
 +  }
 +
-+  /// 名字以 `dsh-auth-` 开头的那条 `Set-Cookie` 就是登录凭据。
++  /// 批准之后主机用 `Set-Cookie` 发下的登录凭据。
++  ///
++  /// 配对发的是 Remote 自己的 cookie(`dsh-remote-<sha256(origin)>`,见 DSH 的
++  /// remote-auth.ts),**不是** 启动令牌登录用的 `dsh-auth-*`;两种都收,优先前者。
 +  static DshCookie? _cookieFrom(Uri base, List<String> setCookies) {
 +    final authority = DshConnection.authorityOf(base);
++    DshCookie? other;
 +    for (final raw in setCookies) {
 +      final cookie = DshConnection.parseSetCookie(raw, authority);
-+      if (cookie != null && cookie.name.startsWith('dsh-auth-')) return cookie;
++      if (cookie == null) continue;
++      if (cookie.name.startsWith('dsh-remote-')) return cookie;
++      other ??= cookie;
 +    }
-+    return null;
++    return other;
 +  }
 +}
 +
