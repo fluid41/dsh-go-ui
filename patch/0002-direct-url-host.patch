@@ -47,17 +47,273 @@ index b1902f2..12f5b85 100644
    runApp(const ProviderScope(child: DshApp()));
    _scheduleDeferredWarmup();
  }
+diff --git a/app/lib/remote/url/pairing_client.dart b/app/lib/remote/url/pairing_client.dart
+new file mode 100644
+index 0000000..0ecab82
+--- /dev/null
++++ b/app/lib/remote/url/pairing_client.dart
+@@ -0,0 +1,246 @@
++// DSH 匿名配对(device pairing)的客户端:手机在网页版登录页上看到的就是这套流程。
++//
++// 三条公开 POST 路由都相对应用目录解析(`https://host:port/` → `pairing/request`),
++// 请求体只有 {id, secret}:
++//   pairing/request → 200 {code, expiresInMs, pollIntervalMs};同一份凭据重复申请返回
++//                     同一张票(不延长有效期、不改变审批结果)
++//   pairing/status  → 200 {status};变 completed 的那次响应带 `Set-Cookie: dsh-auth-…`
++//   pairing/cancel  → 200 撤销这次申请
++// 已登录的电脑在 设置 → 远程连接 里核对配对码并批准,之后这次 status 就变 completed。
++//
++// 用 HttpClient 而不是 package:http:要读 Set-Cookie,而且 main.dart 装的
++// TrustingHttpOverrides 让 `HttpClient()` 就能连自签的局域网端点。
++
++import 'dart:convert';
++import 'dart:io';
++import 'dart:math' as math;
++
++import 'package:dsh_client/dsh_client.dart' show DshCookie;
++
++/// 一次配对申请的身份:uuid v4 + 32 字节随机 secret(base64url,无 padding)。
++///
++/// 只有发起申请的这台手机持有 secret;电脑上显示的 8 位配对码不能用来查询、
++/// 取消或领取申请。同一份凭据贯穿 request/status/cancel 三条路由。
++class PairingCredential {
++  const PairingCredential({required this.id, required this.secret});
++
++  factory PairingCredential.generate([math.Random? random]) {
++    final r = random ?? math.Random.secure();
++    final uuid = List<int>.generate(16, (_) => r.nextInt(256));
++    uuid[6] = (uuid[6] & 0x0f) | 0x40; // RFC 4122 version 4
++    uuid[8] = (uuid[8] & 0x3f) | 0x80; // RFC 4122 variant
++    final secret = base64Url.encode(List<int>.generate(32, (_) => r.nextInt(256))).replaceAll('=', '');
++    return PairingCredential(id: _uuidText(uuid), secret: secret);
++  }
++
++  final String id;
++  final String secret;
++
++  Map<String, Object?> toJson() => {'id': id, 'secret': secret};
++}
++
++/// 主机发回的配对票:配对码、有效期和轮询间隔。
++class PairingTicket {
++  const PairingTicket({required this.code, required this.expiresInMs, required this.pollIntervalMs});
++
++  /// 8 个字符,字母表 `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`(不含 0/1/I/O),
++  /// 展示时写成 `XXXX XXXX`([displayCode])。
++  final String code;
++
++  /// 从收到这张票起算;过期后主机对 status 的回答是 `expired`。
++  final int expiresInMs;
++
++  /// 两次 status 之间至少隔这么久。
++  final int pollIntervalMs;
++
++  /// `XXXX XXXX`:和电脑上显示的一行一样,便于逐位核对。
++  String get displayCode => code.length == 8 ? '${code.substring(0, 4)} ${code.substring(4)}' : code;
++
++  Duration get pollInterval => Duration(milliseconds: pollIntervalMs);
++}
++
++/// `pairing/status` 的回答。
++enum PairingOutcome { pending, completed, denied, cancelled, expired, unavailable }
++
++/// 一次状态查询的结果;`completed` 时 [cookie] 就是登录凭据。
++class PairingReply {
++  const PairingReply(this.outcome, {this.cookie});
++
++  final PairingOutcome outcome;
++  final DshCookie? cookie;
++}
++
++/// 主机的回答不是 200,或 200 里没有能用的内容。
++class PairingException implements Exception {
++  const PairingException(this.status, {this.detail});
++
++  /// HTTP 状态;200 表示响应体读不出来(代理返回了别的页面之类)。
++  final int status;
++
++  /// 响应体,给人看的;里面不会有 secret 或凭据。
++  final String? detail;
++
++  /// 429:申请或查询太频繁,退避后再来。
++  bool get rateLimited => status == 429;
++
++  /// 可以退避重试:429 或 5xx。
++  bool get retryable => rateLimited || status >= 500;
++
++  @override
++  String toString() => 'PairingException($status${detail == null ? '' : ': $detail'})';
++}
++
++/// 配对的三条路由。无状态,页面持有一个即可。
++class PairingClient {
++  const PairingClient({this.timeout = const Duration(seconds: 10)});
++
++  /// 连接超时,同时也是每次完整响应的上限。
++  final Duration timeout;
++
++  /// 申请一个配对码。同一份 [credential] 重复申请拿到的是同一张票。
++  Future<PairingTicket> request(Uri base, PairingCredential credential) async {
++    final reply = await _post(base, 'request', credential);
++    if (reply.status != 200) throw PairingException(reply.status, detail: reply.body);
++    final body = _tryDecode(reply.body);
++    final code = body?['code'];
++    final expiresInMs = body?['expiresInMs'];
++    final pollIntervalMs = body?['pollIntervalMs'];
++    if (code is! String || code.isEmpty) throw PairingException(200, detail: reply.body);
++    if (expiresInMs is! num || pollIntervalMs is! num) throw PairingException(200, detail: reply.body);
++    if (expiresInMs <= 0 || pollIntervalMs <= 0) throw PairingException(200, detail: reply.body);
++    return PairingTicket(
++      code: code,
++      expiresInMs: expiresInMs.toInt(),
++      pollIntervalMs: pollIntervalMs.toInt(),
++    );
++  }
++
++  /// 查询这次申请。`completed` 的那次响应带着登录凭据。
++  Future<PairingReply> status(Uri base, PairingCredential credential) async {
++    final reply = await _post(base, 'status', credential);
++    final body = _tryDecode(reply.body);
++    final outcome = _outcomeOf(body?['status']);
++    // 429(slow-down)和 5xx 是退避信号,不是这次申请的结果;只有主机明确说
++    // unavailable 才算一个结果。
++    if (outcome == null || (reply.status != 200 && outcome != PairingOutcome.unavailable)) {
++      throw PairingException(reply.status, detail: reply.body);
++    }
++    if (outcome == PairingOutcome.completed) {
++      return PairingReply(outcome, cookie: _cookieFrom(base, reply.setCookies));
++    }
++    return PairingReply(outcome);
++  }
++
++  /// 撤销这次申请。已经批准或已拒绝的申请不会被改回取消。
++  Future<void> cancel(Uri base, PairingCredential credential) async {
++    final reply = await _post(base, 'cancel', credential);
++    if (reply.status != 200) throw PairingException(reply.status, detail: reply.body);
++  }
++
++  Future<({int status, List<String> setCookies, String body})> _post(
++    Uri base,
++    String operation,
++    PairingCredential credential,
++  ) async {
++    final payload = utf8.encode(jsonEncode(credential.toJson()));
++    final client = HttpClient()..connectionTimeout = timeout;
++    try {
++      final request = await client.postUrl(_endpoint(base, operation)).timeout(timeout);
++      request.followRedirects = false;
++      request.headers.contentType = ContentType.json;
++      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
++      request.contentLength = payload.length;
++      request.add(payload);
++      final response = await request.close().timeout(timeout);
++      final setCookies = response.headers[HttpHeaders.setCookieHeader] ?? const <String>[];
++      final body = await utf8.decodeStream(response).timeout(timeout);
++      return (status: response.statusCode, setCookies: setCookies, body: body);
++    } finally {
++      client.close(force: true);
++    }
++  }
++
++  /// `pairing/<operation>`,相对应用目录解析:挂载在 `/app/` 下的端点和根一样。
++  static Uri _endpoint(Uri base, String operation) {
++    final path = base.path.endsWith('/') ? base.path : '${base.path}/';
++    return Uri(
++      scheme: base.scheme,
++      host: base.host,
++      port: base.hasPort ? base.port : null,
++      path: '${path}pairing/$operation',
++    );
++  }
++
++  /// 名字以 `dsh-auth-` 开头的那条 `Set-Cookie` 就是登录凭据。
++  static DshCookie? _cookieFrom(Uri base, List<String> setCookies) {
++    for (final raw in setCookies) {
++      final cookie = _parseSetCookie(raw, _authorityOf(base));
++      if (cookie != null && cookie.name.startsWith('dsh-auth-')) return cookie;
++    }
++    return null;
++  }
++}
++
++/// `host:port`,没有写端口时按 scheme 补 80/443。
++String _authorityOf(Uri base) {
++  final host = base.host.contains(':') ? '[${base.host}]' : base.host;
++  final port = base.hasPort ? base.port : (base.scheme == 'https' ? 443 : 80);
++  return '$host:$port';
++}
++
++/// 一条 `Set-Cookie`:值取到第一个 `;` 为止;`Max-Age`/`Expires` 能读出来就填
++/// [DshCookie.expiresAt],读不出来就留空(凭据照样能用)。
++DshCookie? _parseSetCookie(String raw, String authority) {
++  final parts = raw.split(';');
++  final first = parts.first;
++  final eq = first.indexOf('=');
++  if (eq <= 0) return null;
++  final name = first.substring(0, eq).trim();
++  final value = first.substring(eq + 1).trim();
++  DateTime? expiresAt;
++  for (final attribute in parts.skip(1)) {
++    final at = attribute.indexOf('=');
++    final key = (at < 0 ? attribute : attribute.substring(0, at)).trim().toLowerCase();
++    final attributeValue = at < 0 ? '' : attribute.substring(at + 1).trim();
++    if (key == 'max-age') {
++      final seconds = int.tryParse(attributeValue);
++      if (seconds != null) expiresAt = DateTime.now().add(Duration(seconds: seconds));
++    } else if (key == 'expires' && expiresAt == null) {
++      try {
++        expiresAt = HttpDate.parse(attributeValue);
++      } on Object {
++        // 读不出来的过期时间只影响「什么时候重新配对」,不影响这次登录。
++      }
++    }
++  }
++  if (name.isEmpty || value.isEmpty) return null;
++  return DshCookie(name: name, value: value, authority: authority, expiresAt: expiresAt);
++}
++
++PairingOutcome? _outcomeOf(Object? status) => switch (status) {
++  'pending' => PairingOutcome.pending,
++  'completed' => PairingOutcome.completed,
++  'denied' => PairingOutcome.denied,
++  'cancelled' => PairingOutcome.cancelled,
++  'expired' => PairingOutcome.expired,
++  'unavailable' => PairingOutcome.unavailable,
++  _ => null,
++};
++
++/// 响应体不是 JSON 对象时当没有(反向代理的错误页、空体)。
++Map<Object?, Object?>? _tryDecode(String body) {
++  if (body.trim().isEmpty) return null;
++  try {
++    final decoded = jsonDecode(body);
++    return decoded is Map ? decoded : null;
++  } on FormatException {
++    return null;
++  }
++}
++
++/// `8-4-4-4-12` 的十六进制 uuid。
++String _uuidText(List<int> bytes) {
++  final hex = [for (final byte in bytes) byte.toRadixString(16).padLeft(2, '0')].join();
++  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-'
++      '${hex.substring(16, 20)}-${hex.substring(20)}';
++}
 diff --git a/app/lib/remote/url/url_host_config.dart b/app/lib/remote/url/url_host_config.dart
 new file mode 100644
-index 0000000..47e5da4
+index 0000000..10e5b3b
 --- /dev/null
 +++ b/app/lib/remote/url/url_host_config.dart
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,97 @@
++import 'dart:convert';
 +import 'dart:math' as math;
++
++import 'package:dsh_client/dsh_client.dart' show DshCookie;
 +
 +/// One saved DSH Web endpoint reached directly (`https://host:port/`), the way
 +/// a browser opens it. Persisted as JSON in SharedPreferences (no secrets: the
-+/// launch token lives in the [SecretStore] under [UrlHostSecrets] keys).
++/// launch token and the pairing credential live in the [SecretStore] under
++/// [UrlHostSecrets] keys).
 +///
 +/// The certificate of such an endpoint is usually self-signed (a LAN box), so
 +/// the page that saves it asks once before trusting it
@@ -117,16 +373,37 @@ index 0000000..47e5da4
 +
 +/// The secret material for one direct host, loaded from the [SecretStore].
 +class UrlHostSecrets {
-+  const UrlHostSecrets({this.token});
++  const UrlHostSecrets({this.token, this.cookie});
 +
 +  /// Launch token handed to `DshClient.connect`; null (or empty) when the
 +  /// endpoint does not ask for one.
 +  final String? token;
 +
++  /// The sign-in credential an approved pairing minted: `DshCookie.toJson()`
++  /// as JSON text. A host that paired has no token; when both are stored the
++  /// cookie wins (pairing is the newer, device-bound credential).
++  final String? cookie;
++
 +  static String tokenKey(String hostId) => 'url.$hostId.token';
++
++  static String cookieKey(String hostId) => 'url.$hostId.cookie';
++
++  /// The stored cookie as the [DshCookie] a connect needs; unreadable data is
++  /// no credential at all (the connect then reports what the endpoint answers).
++  static DshCookie? decodeCookie(String? json) {
++    if (json == null || json.isEmpty) return null;
++    try {
++      final decoded = jsonDecode(json);
++      if (decoded is! Map) return null;
++      final cookie = DshCookie.fromJson(decoded.cast<String, Object?>());
++      return cookie.name.isEmpty || cookie.value.isEmpty ? null : cookie;
++    } catch (_) {
++      return null;
++    }
++  }
 +}
 diff --git a/app/lib/state/connection_state.dart b/app/lib/state/connection_state.dart
-index 04d52cd..6419ea3 100644
+index 04d52cd..ce8387e 100644
 --- a/app/lib/state/connection_state.dart
 +++ b/app/lib/state/connection_state.dart
 @@ -1,5 +1,6 @@
@@ -136,7 +413,7 @@ index 04d52cd..6419ea3 100644
  
  import 'package:dsh_client/dsh_client.dart';
  import 'package:flutter_riverpod/flutter_riverpod.dart';
-@@ -199,12 +200,142 @@ final sshLinkFactoryProvider = Provider<SshLinkFactory>(
+@@ -199,12 +200,148 @@ final sshLinkFactoryProvider = Provider<SshLinkFactory>(
    },
  );
  
@@ -180,11 +457,13 @@ index 04d52cd..6419ea3 100644
 +    if (baseUri == null || !baseUri.hasScheme || baseUri.host.isEmpty) {
 +      throw HostLinkError(HostLinkErrorKind.unreachable, appL10n.remoteErrInvalidServer);
 +    }
-+    final token = (await r.read(hostsProvider.notifier).loadUrlSecrets(config.id)).token?.trim() ?? '';
++    final secrets = await r.read(hostsProvider.notifier).loadUrlSecrets(config.id);
 +    if (!r.mounted) return null;
++    final token = secrets.token?.trim() ?? '';
++    final cookie = UrlHostSecrets.decodeCookie(secrets.cookie);
 +    final DshClient client;
 +    try {
-+      client = await _open(baseUri, token);
++      client = await _open(baseUri, token, cookie);
 +    } catch (error) {
 +      if (!r.mounted) return null;
 +      throw _connectError(error);
@@ -229,11 +508,15 @@ index 04d52cd..6419ea3 100644
 +    return connection;
 +  }
 +
-+  /// Logs in with [token] when there is one. An endpoint without a token is
-+  /// opened the way a browser opens it: no login request, the first call
-+  /// decides (it works when the endpoint asks for nothing, and fails with the
-+  /// endpoint's own answer when it does).
-+  Future<DshClient> _open(Uri baseUri, String token) async {
++  /// Opens the endpoint with the credential it has. An approved pairing minted
++  /// a cookie, which is sent as the session; otherwise a launch token logs in.
++  /// With neither, the endpoint is opened the way a browser opens it: no login
++  /// request, the first call decides (it works when the endpoint asks for
++  /// nothing, and fails with the endpoint's own answer when it does).
++  Future<DshClient> _open(Uri baseUri, String token, DshCookie? cookie) async {
++    if (cookie != null) {
++      return DshClient.connect(baseUri: baseUri, cookie: cookie, backgroundLists: true, startMux: false);
++    }
 +    if (token.isEmpty) return DshClient(DshConnection(baseUri), backgroundLists: true);
 +    return DshClient.connect(baseUri: baseUri, token: token, backgroundLists: true, startMux: false);
 +  }
@@ -279,7 +562,7 @@ index 04d52cd..6419ea3 100644
      case HostKind.ssh:
        // Reconnect only for changes that matter to the session (not a rename
        // or a freshly pinned key).
-@@ -286,6 +417,16 @@ void _observeRemoteLink(Ref ref, HostLink link, HostKind kind) {
+@@ -286,6 +423,16 @@ void _observeRemoteLink(Ref ref, HostLink link, HostKind kind) {
  
  /// Status of a host's link for the UI (idle for 本机).
  final hostLinkStatusProvider = StreamProvider.autoDispose.family<HostLinkStatus, HostRef>((ref, host) {
@@ -296,7 +579,7 @@ index 04d52cd..6419ea3 100644
    final link = ref.watch(hostLinkProvider(host));
    if (link == null) return Stream.value(HostLinkStatus.idle);
    return Stream.multi((controller) {
-@@ -303,6 +444,7 @@ final hostNameProvider = Provider.autoDispose.family<String?, HostRef>((ref, hos
+@@ -303,6 +450,7 @@ final hostNameProvider = Provider.autoDispose.family<String?, HostRef>((ref, hos
      HostKind.local => appL10n.commonThisPhone,
      HostKind.ssh => ref.watch(hostsProvider.select((s) => s.sshById(host.id)?.name)),
      HostKind.relay => ref.watch(relayAccountProvider.select((a) => a.value?.hostById(host.id)?.name)) ?? host.name,
@@ -304,7 +587,7 @@ index 04d52cd..6419ea3 100644
    };
  });
  
-@@ -370,6 +512,11 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
+@@ -370,6 +518,11 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
        unawaited(ref.read(hostsProvider.notifier).ready);
        return;
      }
@@ -316,7 +599,7 @@ index 04d52cd..6419ea3 100644
      final link = ref.read(hostLinkProvider(host));
      if (link == null) return;
      final phase = link.status.phase;
-@@ -608,5 +755,11 @@ AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
+@@ -608,5 +761,11 @@ AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
        return ref.watch(remoteConnectionProvider(host));
      case HostKind.relay:
        return ref.watch(remoteConnectionProvider(host));
@@ -329,7 +612,7 @@ index 04d52cd..6419ea3 100644
    }
  }
 diff --git a/app/lib/state/hosts_state.dart b/app/lib/state/hosts_state.dart
-index fc7eee7..dc965f0 100644
+index fc7eee7..f887cb3 100644
 --- a/app/lib/state/hosts_state.dart
 +++ b/app/lib/state/hosts_state.dart
 @@ -16,6 +16,7 @@ import '../remote/relay/webrtc_peer.dart';
@@ -503,12 +786,12 @@ index fc7eee7..dc965f0 100644
    /// Adds or replaces [config]. With [secrets], stores the one matching the
    /// auth method and deletes the other kind, so a host never keeps a stale
    /// password next to its key.
-@@ -255,6 +300,62 @@ class HostsController extends Notifier<HostsState> {
+@@ -255,6 +300,76 @@ class HostsController extends Notifier<HostsState> {
      return saved;
    }
  
 +  /// Adds or replaces a direct endpoint. With [secrets], stores its launch
-+  /// token (an empty one deletes the stored token).
++  /// token and its pairing credential (null or empty deletes the stored one).
 +  /// Returns the preferences write result. A false result does not undo the
 +  /// in-memory config or any completed secret operations.
 +  Future<bool> saveUrl(UrlHostConfig config, {UrlHostSecrets? secrets}) async {
@@ -530,35 +813,49 @@ index fc7eee7..dc965f0 100644
 +  }
 +
 +  Future<void> _writeUrlSecrets(UrlHostConfig config, UrlHostSecrets secrets) async {
-+    final key = UrlHostSecrets.tokenKey(config.id);
-+    final token = secrets.token?.trim();
-+    if (token == null || token.isEmpty) {
-+      await _secrets.delete(key);
-+    } else {
-+      await _secrets.write(key, token);
++    final id = config.id;
++    Future<void> put(String key, String? value) async {
++      if (value == null || value.isEmpty) {
++        await _secrets.delete(key);
++      } else {
++        await _secrets.write(key, value);
++      }
 +    }
++
++    await put(UrlHostSecrets.tokenKey(id), secrets.token?.trim());
++    // 配对得到的凭据是 DshCookie 的 JSON;它和令牌是同一台主机的两种登录方式。
++    await put(UrlHostSecrets.cookieKey(id), secrets.cookie);
 +  }
 +
-+  /// The launch token a connect needs; a read failure means "no token" (the
-+  /// connect then reports whatever the endpoint answers).
++  /// The launch token and pairing credential a connect needs; a read failure
++  /// means "no credential" (the connect then reports whatever the endpoint
++  /// answers).
 +  Future<UrlHostSecrets> loadUrlSecrets(String id, {bool throwOnReadError = false}) async {
-+    String? token;
-+    try {
-+      token = await _secrets.read(UrlHostSecrets.tokenKey(id));
-+    } catch (_) {
-+      if (throwOnReadError) rethrow;
++    Future<String?> read(String key) async {
++      try {
++        return await _secrets.read(key);
++      } catch (_) {
++        if (throwOnReadError) rethrow;
++        return null;
++      }
 +    }
-+    return UrlHostSecrets(token: token);
++
++    final token = await read(UrlHostSecrets.tokenKey(id));
++    final cookie = UrlHostSecrets.decodeCookie(await read(UrlHostSecrets.cookieKey(id)));
++    return UrlHostSecrets(token: token, cookie: cookie == null ? null : jsonEncode(cookie.toJson()));
 +  }
 +
-+  /// Removes the endpoint and its token; switches back to 本机 if it was active.
-+  /// Returns whether the host list was saved; credential cleanup remains best effort.
++  /// Removes the endpoint and its credentials; switches back to 本机 if it was
++  /// active. Returns whether the host list was saved; credential cleanup
++  /// remains best effort.
 +  Future<bool> removeUrl(String id) async {
 +    if (!await _waitForSnapshot()) return false;
 +    final saved = await _persistUrl([...state.url.where((h) => h.id != id)]);
-+    try {
-+      await _secrets.delete(UrlHostSecrets.tokenKey(id));
-+    } catch (_) {}
++    for (final key in [UrlHostSecrets.tokenKey(id), UrlHostSecrets.cookieKey(id)]) {
++      try {
++        await _secrets.delete(key);
++      } catch (_) {}
++    }
 +    unawaited(ref.read(activeHostProvider.notifier).forget((h) => h == HostRef.url(id)));
 +    return saved;
 +  }
@@ -1040,16 +1337,19 @@ index d33973b..646aad7 100644
  /// The signed-in account's hosts (the account itself is [_AccountCard]).
 diff --git a/app/lib/ui/remote/url_host_page.dart b/app/lib/ui/remote/url_host_page.dart
 new file mode 100644
-index 0000000..06472c9
+index 0000000..6b37a81
 --- /dev/null
 +++ b/app/lib/ui/remote/url_host_page.dart
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,849 @@
 +import 'dart:async';
++import 'dart:convert';
 +
++import 'package:dsh_client/dsh_client.dart' show DshCookie;
 +import 'package:flutter/material.dart';
 +import 'package:flutter_riverpod/flutter_riverpod.dart';
 +
 +import '../../l10n/l10n.dart';
++import '../../remote/url/pairing_client.dart';
 +import '../../state/connection_state.dart';
 +import '../../state/hosts_state.dart';
 +import '../../state/remote_trust.dart';
@@ -1063,11 +1363,15 @@ index 0000000..06472c9
 +
 +/// Add or edit a direct DSH Web endpoint (`https://host:port/`).
 +///
-+/// The endpoint is reached exactly as a browser reaches it, so saving probes
-+/// the address first (lib/state/remote_trust.dart): a self-signed LAN box is
-+/// the usual case, and its certificate is shown for a one-time trust decision
-+/// instead of saving a host that cannot connect. Nothing is saved until that
-+/// decision is made, so a saved endpoint is always one the app may trust.
++/// The endpoint is reached exactly as a browser reaches it, so the address is
++/// probed first (lib/state/remote_trust.dart): a self-signed LAN box is the
++/// usual case, and its certificate is shown for a one-time trust decision
++/// instead of saving a host that cannot connect.
++///
++/// Signing in is anonymous pairing (lib/remote/url/pairing_client.dart): the
++/// phone asks for a code, the already signed-in computer approves it in
++/// 设置 → 远程连接, and the approving reply carries the session cookie. The
++/// launch-token form stays as the secondary way in.
 +class UrlHostFormPage extends ConsumerStatefulWidget {
 +  const UrlHostFormPage({super.key, this.existing});
 +
@@ -1079,6 +1383,11 @@ index 0000000..06472c9
 +}
 +
 +class _UrlHostFormPageState extends ConsumerState<UrlHostFormPage> {
++  static const _client = PairingClient();
++
++  /// 429/5xx 退避重试的上限;成功读到一次状态就清零。
++  static const _maxPollRetries = 3;
++
 +  late final String _id = widget.existing?.id ?? UrlHostConfig.newId();
 +  late final _name = TextEditingController(text: widget.existing?.name ?? '');
 +  late final _url = TextEditingController(text: widget.existing?.url ?? '');
@@ -1086,6 +1395,30 @@ index 0000000..06472c9
 +  bool _obscure = true;
 +  bool _saving = false;
 +  bool _secretsLoaded = false;
++  bool _tokenOpen = false;
++
++  /// The pairing credential already stored for this endpoint
++  /// ([DshCookie.toJson] JSON). Every save keeps it: it is the sign-in the host
++  /// has now.
++  String? _cookie;
++
++  /// Pairing: asking for a code, then showing it while status is polled.
++  bool _requesting = false;
++  bool _polling = false;
++  PairingCredential? _credential;
++  Uri? _pairingBase;
++  PairingTicket? _ticket;
++  DateTime? _expiresAt;
++  Timer? _pollTimer;
++  Timer? _ticker;
++  int _retries = 0;
++
++  /// How the last request ended (denied, expired, cancelled, failed).
++  String? _pairMessage;
++  String? _pairError;
++
++  /// What the trust card continues with once the person trusts the certificate.
++  bool _trustThenPair = true;
 +
 +  /// A problem that isn't about one field (saving failed).
 +  String? _formError;
@@ -1098,6 +1431,11 @@ index 0000000..06472c9
 +  UntrustedCertificate? _pendingCert;
 +
 +  bool get _editing => widget.existing != null;
++
++  /// A code is on screen and its status is being polled.
++  bool get _waiting => _ticket != null && _credential != null;
++
++  bool get _busy => _saving || _requesting;
 +
 +  /// The form as opened (with the saved token once it is read).
 +  late String _clean;
@@ -1132,6 +1470,7 @@ index 0000000..06472c9
 +    if (!mounted) return;
 +    setState(() {
 +      _secretsLoaded = true;
++      _cookie = secrets.cookie;
 +      // Text edits (including paste and an explicit clear) win over a late
 +      // storage read. Selection-only changes still allow the initial load.
 +      if (!edited) _token.text = secrets.token ?? '';
@@ -1141,6 +1480,15 @@ index 0000000..06472c9
 +
 +  @override
 +  void dispose() {
++    _pollTimer?.cancel();
++    _ticker?.cancel();
++    // Still waiting for an approval: withdraw the request, so the computer's
++    // 远程连接 list does not keep a code nobody is watching.
++    final credential = _credential;
++    final base = _pairingBase;
++    if (credential != null && base != null) {
++      unawaited(_client.cancel(base, credential).catchError((Object _) {}));
++    }
 +    _name.dispose();
 +    _url.dispose();
 +    _token.dispose();
@@ -1182,6 +1530,216 @@ index 0000000..06472c9
 +    return UrlHostConfig(id: _id, name: name.isEmpty ? endpoint.host : name, url: endpoint.toString());
 +  }
 +
++  // ── Pairing ────────────────────────────────────────────────────────────────
++
++  /// Asks for a pairing code: certificate first, then `pairing/request`.
++  Future<void> _startPairing() async {
++    FocusManager.instance.primaryFocus?.unfocus();
++    final config = _draft();
++    if (config == null) return;
++    setState(() {
++      _formError = null;
++      _pairMessage = null;
++      _pairError = null;
++      _requesting = true;
++    });
++    try {
++      // The certificate first, as a browser would ask: without the person's yes
++      // no request is made (the card asks, and _trustPending continues).
++      if (!await RemoteTrust.instance.probe(Uri.parse(config.url))) {
++        if (!mounted) return;
++        final certificate = RemoteTrust.instance.rejected.value;
++        final message = context.l10n.remoteErrFingerprintUntrusted;
++        setState(() {
++          _pendingCert = certificate;
++          _trustThenPair = true;
++          if (certificate == null) _formError = message;
++        });
++        return;
++      }
++      await _requestPairing(config);
++    } finally {
++      if (mounted) setState(() => _requesting = false);
++    }
++  }
++
++  Future<void> _requestPairing(UrlHostConfig config) async {
++    final base = Uri.parse(config.url);
++    final credential = PairingCredential.generate();
++    _pairingBase = base;
++    setState(() {
++      _requesting = true;
++      _pairMessage = null;
++      _pairError = null;
++      _formError = null;
++    });
++    try {
++      final ticket = await _client.request(base, credential);
++      if (!mounted) {
++        unawaited(_client.cancel(base, credential).catchError((Object _) {}));
++        return;
++      }
++      setState(() {
++        _credential = credential;
++        _ticket = ticket;
++        _expiresAt = DateTime.now().add(Duration(milliseconds: ticket.expiresInMs));
++        _retries = 0;
++      });
++      _ticker?.cancel();
++      _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
++        if (mounted) setState(() {});
++      });
++      _schedule(ticket.pollInterval);
++    } on PairingException catch (error) {
++      if (!mounted) return;
++      setState(() {
++        _pairMessage = error.rateLimited
++            ? localizedText('刚申请过，稍等一下再试。', 'A request was just made. Try again in a moment.')
++            : localizedText('申请配对失败。', 'The pairing request failed.');
++        _pairError = '$error';
++      });
++    } catch (error) {
++      if (!mounted) return;
++      setState(() {
++        _pairMessage = localizedText('连不上这台主机。', 'Cannot reach this host.');
++        _pairError = '$error';
++      });
++    } finally {
++      if (mounted) setState(() => _requesting = false);
++    }
++  }
++
++  void _schedule(Duration delay) {
++    _pollTimer?.cancel();
++    final wait = delay < const Duration(milliseconds: 250) ? const Duration(milliseconds: 250) : delay;
++    _pollTimer = Timer(wait, () => unawaited(_poll()));
++  }
++
++  /// One `pairing/status` read: the code stays until the computer decides.
++  Future<void> _poll() async {
++    final credential = _credential;
++    final ticket = _ticket;
++    final base = _pairingBase;
++    if (credential == null || ticket == null || base == null || _polling) return;
++    setState(() => _polling = true);
++    try {
++      final reply = await _client.status(base, credential);
++      // A replacement request (取消, 重新申请) owns the UI now.
++      if (!mounted || !identical(_credential, credential)) return;
++      _retries = 0;
++      switch (reply.outcome) {
++        case PairingOutcome.pending:
++          _schedule(ticket.pollInterval);
++        case PairingOutcome.completed:
++          await _completePairing(reply.cookie);
++        case PairingOutcome.denied:
++          _stopPairing(message: localizedText('电脑拒绝了这次申请。', 'The computer denied this request.'));
++        case PairingOutcome.cancelled:
++          _stopPairing(message: localizedText('申请已取消。', 'The request was cancelled.'));
++        case PairingOutcome.expired:
++          _stopPairing(message: localizedText('配对码已过期，重新申请。', 'The code expired. Request a new one.'));
++        case PairingOutcome.unavailable:
++          _stopPairing(message: localizedText('主机暂时无法配对，稍后再试。', 'The host cannot pair right now. Try again later.'));
++      }
++    } on PairingException catch (error) {
++      if (!mounted || !identical(_credential, credential)) return;
++      if (error.retryable && _retries < _maxPollRetries) {
++        _retries++;
++        _schedule(ticket.pollInterval * (1 << (_retries - 1)));
++      } else {
++        _stopPairing(
++          message: localizedText('没拿到配对结果，稍后再试。', 'Could not read the pairing status. Try again.'),
++          error: '$error',
++        );
++      }
++    } catch (error) {
++      if (!mounted || !identical(_credential, credential)) return;
++      _stopPairing(
++        message: localizedText('连不上这台主机。', 'Cannot reach this host.'),
++        error: '$error',
++      );
++    } finally {
++      if (mounted) setState(() => _polling = false);
++    }
++  }
++
++  /// Approved: keep the minted cookie as this host's sign-in and leave.
++  Future<void> _completePairing(DshCookie? cookie) async {
++    if (cookie == null) {
++      _stopPairing(
++        message: localizedText(
++          '电脑批准了，但主机没有返回登录凭据，请重新申请。',
++          'Approved, but the host returned no credential. Request again.',
++        ),
++      );
++      return;
++    }
++    final config = _draft();
++    final pairedBase = _pairingBase;
++    _stopPairing();
++    if (config == null) return;
++    // The credential is bound to the address it was approved for; an address
++    // edited while the code was on screen cannot take it.
++    if (pairedBase == null || Uri.parse(config.url) != pairedBase) {
++      setState(
++        () => _formError = localizedText(
++          '地址在申请期间改了，配对码作废，请重新申请。',
++          'The address changed while waiting, so that code is void. Request a new one.',
++        ),
++      );
++      return;
++    }
++    final stored = jsonEncode(cookie.toJson());
++    // The pairing credential replaces the launch token: same host, one way in.
++    _token.clear();
++    setState(() => _saving = true);
++    // An unreadable secret store is a failed save like any other.
++    final saved = await ref
++        .read(hostsProvider.notifier)
++        .saveUrl(config, secrets: UrlHostSecrets(cookie: stored))
++        .catchError((Object _) => false);
++    if (!mounted) return;
++    if (!saved) {
++      setState(() {
++        _saving = false;
++        _formError = context.l10n.commonSaveFailed;
++      });
++      return;
++    }
++    _cookie = stored;
++    ref.invalidate(urlConnectionProvider(HostRef.url(_id)));
++    Navigator.of(context).pop(config);
++  }
++
++  void _cancelPairing() {
++    final credential = _credential;
++    final base = _pairingBase;
++    _stopPairing();
++    if (credential != null && base != null) {
++      unawaited(_client.cancel(base, credential).catchError((Object _) {}));
++    }
++  }
++
++  /// Stops waiting: no timer, no credential, and the reason (if any) on screen.
++  void _stopPairing({String? message, String? error}) {
++    _pollTimer?.cancel();
++    _pollTimer = null;
++    _ticker?.cancel();
++    _ticker = null;
++    _credential = null;
++    _pairingBase = null;
++    _ticket = null;
++    _expiresAt = null;
++    _retries = 0;
++    if (!mounted) return;
++    setState(() {
++      _pairMessage = message;
++      _pairError = error;
++    });
++  }
++
++  // ── The launch-token path ──────────────────────────────────────────────────
++
 +  Future<void> _save() async {
 +    if (_editing && !_secretsLoaded) return;
 +    FocusManager.instance.primaryFocus?.unfocus();
@@ -1193,7 +1751,7 @@ index 0000000..06472c9
 +    });
 +    try {
 +      // The certificate first, as a browser would ask: without the person's yes
-+      // nothing is saved (the card asks, and _trustAndSave saves).
++      // nothing is saved (the card asks, and _persist runs after).
 +      if (await RemoteTrust.instance.probe(Uri.parse(config.url))) {
 +        await _persist(config);
 +        return;
@@ -1203,6 +1761,7 @@ index 0000000..06472c9
 +      final message = context.l10n.remoteErrFingerprintUntrusted;
 +      setState(() {
 +        _pendingCert = certificate;
++        _trustThenPair = false;
 +        if (certificate == null) _formError = message;
 +      });
 +    } finally {
@@ -1210,7 +1769,7 @@ index 0000000..06472c9
 +    }
 +  }
 +
-+  Future<void> _trustAndSave() async {
++  Future<void> _trustPending() async {
 +    final certificate = _pendingCert;
 +    final config = _draft();
 +    if (certificate == null || config == null) return;
@@ -1219,16 +1778,25 @@ index 0000000..06472c9
 +      await RemoteTrust.instance.trust(certificate);
 +      if (!mounted) return;
 +      setState(() => _pendingCert = null);
-+      await _persist(config);
++      if (_trustThenPair) {
++        await _requestPairing(config);
++      } else {
++        await _persist(config);
++      }
 +    } finally {
 +      if (mounted) setState(() => _saving = false);
 +    }
 +  }
 +
 +  Future<void> _persist(UrlHostConfig config) async {
-+    final saved = await ref
-+        .read(hostsProvider.notifier)
-+        .saveUrl(config, secrets: UrlHostSecrets(token: _token.text.trim()));
++    final token = _token.text.trim();
++    // A typed token is the sign-in to use from here on: the cookie wins over a
++    // token in the connection, so the old pairing credential has to go.
++    if (token.isNotEmpty) _cookie = null;
++    final saved = await ref.read(hostsProvider.notifier).saveUrl(
++      config,
++      secrets: UrlHostSecrets(token: token, cookie: _cookie),
++    );
 +    if (!mounted) return;
 +    if (!saved) {
 +      setState(() => _formError = context.l10n.commonSaveFailed);
@@ -1270,6 +1838,8 @@ index 0000000..06472c9
 +    Navigator.of(context).pop();
 +  }
 +
++  // ── UI ─────────────────────────────────────────────────────────────────────
++
 +  @override
 +  Widget build(BuildContext context) {
 +    final l10n = context.l10n;
@@ -1277,7 +1847,7 @@ index 0000000..06472c9
 +    final scheme = theme.colorScheme;
 +    final colors = DshColors.of(context);
 +    final mono = AppType.mono(size: 15, color: scheme.onSurface, height: 1.4);
-+    final busy = _saving;
++    final busy = _busy;
 +
 +    final page = AppPage.list(
 +      title: _editing
@@ -1323,35 +1893,16 @@ index 0000000..06472c9
 +                        ),
 +                      ),
 +                    ),
-+                    FormFieldBlock(
-+                      label: l10n.remoteDshToken,
-+                      helper: localizedText('可留空：端点不校验令牌时', 'Optional: leave blank when the endpoint asks for none'),
-+                      child: TextField(
-+                        controller: _token,
-+                        obscureText: _obscure,
-+                        obscuringCharacter: '•',
-+                        autocorrect: false,
-+                        enableSuggestions: false,
-+                        enableIMEPersonalizedLearning: false,
-+                        keyboardType: TextInputType.visiblePassword,
-+                        decoration: InputDecoration(
-+                          suffixIcon: IconButton(
-+                            tooltip: _obscure ? l10n.remoteShow : l10n.commonHide,
-+                            icon: Icon(_obscure ? AppIcons.showSecret : AppIcons.hideSecret, size: 20),
-+                            onPressed: () => setState(() => _obscure = !_obscure),
-+                          ),
-+                        ),
-+                      ),
-+                    ),
 +                  ],
 +                ),
 +              ],
 +            ),
++            _pairingBlock(theme, colors),
 +            if (_pendingCert case final certificate?)
 +              _TrustCard(
 +                certificate: certificate,
 +                busy: busy,
-+                onTrust: _trustAndSave,
++                onTrust: _trustPending,
 +                onCancel: () => setState(() => _pendingCert = null),
 +              ),
 +            if (_formError case final error?)
@@ -1359,6 +1910,7 @@ index 0000000..06472c9
 +                padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
 +                child: Text(error, style: theme.textTheme.bodySmall?.copyWith(color: colors.danger)),
 +              ),
++            _tokenSection(mono),
 +            if (_editing)
 +              Center(
 +                child: TextButton.icon(
@@ -1376,26 +1928,196 @@ index 0000000..06472c9
 +
 +    return DiscardGuard(
 +      listenable: _edits,
-+      isDirty: () => !_saving && _signature() != _clean,
++      isDirty: () => !_busy && _signature() != _clean,
 +      child: Stack(
 +        children: [
 +          page,
-+          Positioned(
-+            left: 0,
-+            right: 0,
-+            bottom: MediaQuery.viewInsetsOf(context).bottom,
-+            child: FormBottomBar(
-+              child: FilledButton(onPressed: busy ? null : _save, child: Text(l10n.commonSave)),
++          if (_editing || _tokenOpen)
++            Positioned(
++              left: 0,
++              right: 0,
++              bottom: MediaQuery.viewInsetsOf(context).bottom,
++              child: FormBottomBar(
++                child: FilledButton(
++                  onPressed: busy ? null : _save,
++                  child: Text(_editing ? l10n.commonSave : localizedText('保存并连接', 'Save and connect')),
++                ),
++              ),
 +            ),
-+          ),
 +        ],
 +      ),
++    );
++  }
++
++  /// The pairing area: ask for a code, or show the one waiting for approval.
++  Widget _pairingBlock(ThemeData theme, DshColors colors) {
++    final scheme = theme.colorScheme;
++    return SettingsSection(
++      title: localizedText('配对登录', 'Pairing sign-in'),
++      footer: Text(
++        localizedText(
++          '在电脑上打开 设置 → 远程连接，核对这里显示的配对码，再点「批准」。',
++          'On the computer, open Settings → Remote connection, compare the code shown here, then approve it.',
++        ),
++      ),
++      children: [
++        Padding(
++          padding: const EdgeInsets.fromLTRB(SettingsMetrics.inset, 16, SettingsMetrics.inset, 16),
++          child: Column(
++            crossAxisAlignment: CrossAxisAlignment.stretch,
++            children: [
++              if (_waiting) ...[
++                _codeWell(colors),
++                const SizedBox(height: 12),
++                Row(
++                  mainAxisAlignment: MainAxisAlignment.center,
++                  children: [
++                    if (_polling) ...[
++                      const SizedBox.square(dimension: 14, child: CircularProgressIndicator(strokeWidth: 2)),
++                      const SizedBox(width: 10),
++                    ],
++                    Text(
++                      _countdownText(),
++                      style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
++                    ),
++                  ],
++                ),
++                const SizedBox(height: 8),
++                Text(
++                  localizedText('电脑上点「批准」后，这里会自动登录。', 'This signs in on its own once the computer approves.'),
++                  textAlign: TextAlign.center,
++                  style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.5),
++                ),
++                const SizedBox(height: 6),
++                Center(
++                  child: TextButton(
++                    onPressed: _cancelPairing,
++                    child: Text(localizedText('取消申请', 'Cancel request')),
++                  ),
++                ),
++              ] else ...[
++                if (_requesting)
++                  Row(
++                    children: [
++                      const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2.2)),
++                      const SizedBox(width: 12),
++                      Expanded(
++                        child: Text(
++                          localizedText('正在申请配对码…', 'Requesting a pairing code…'),
++                          style: theme.textTheme.bodyMedium,
++                        ),
++                      ),
++                    ],
++                  )
++                else
++                  FilledButton(
++                    onPressed: _busy ? null : _startPairing,
++                    child: Text(
++                      _pairMessage == null
++                          ? localizedText('申请配对', 'Request pairing')
++                          : localizedText('重新申请', 'Request again'),
++                    ),
++                  ),
++                if (_pairMessage case final message?) ...[
++                  const SizedBox(height: 12),
++                  Text(message, style: theme.textTheme.bodyMedium?.copyWith(color: colors.danger)),
++                ],
++                if (_pairError case final error?) ...[
++                  const SizedBox(height: 6),
++                  SelectableText(
++                    error,
++                    style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.5),
++                  ),
++                ],
++              ],
++            ],
++          ),
++        ),
++      ],
++    );
++  }
++
++  /// The code as the computer shows it, big enough to read across the room.
++  Widget _codeWell(DshColors colors) {
++    final code = _ticket!.displayCode;
++    return Semantics(
++      label: code.split('').where((character) => character != ' ').join(' '),
++      excludeSemantics: true,
++      child: Container(
++        width: double.infinity,
++        padding: const EdgeInsets.symmetric(vertical: 16),
++        decoration: ShapeDecoration(
++          color: colors.codeWellBg,
++          shape: Squircle.border(AppShape.md, side: BorderSide(color: colors.codeWellBorder, width: 0.5)),
++        ),
++        child: Text(
++          code,
++          textAlign: TextAlign.center,
++          style: AppType.mono(size: 30, weight: FontWeight.w600, color: colors.codeWellFg, height: 1.2),
++        ),
++      ),
++    );
++  }
++
++  String _countdownText() {
++    final expiresAt = _expiresAt;
++    if (expiresAt == null) return '';
++    final left = expiresAt.difference(DateTime.now());
++    final seconds = left.isNegative ? 0 : left.inSeconds;
++    final text = '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
++    return localizedText('还剩 $text', '$text left');
++  }
++
++  /// The launch-token form, collapsed until someone needs it.
++  Widget _tokenSection(TextStyle mono) {
++    final l10n = context.l10n;
++    return SettingsSection(
++      children: [
++        SettingsTile(
++          icon: AppIcons.link,
++          tinted: false,
++          title: localizedText('用登录链接或令牌', 'Use a login link or token'),
++          subtitle: localizedText(
++            '电脑上 dsh web 打出的带 token 的地址',
++            'The address `dsh web` prints, with its token',
++          ),
++          chevron: false,
++          trailing: Icon(_tokenOpen ? AppIcons.collapse : AppIcons.expand, size: 20),
++          onTap: _busy ? null : () => setState(() => _tokenOpen = !_tokenOpen),
++        ),
++        if (_tokenOpen)
++          FormFieldGroup(
++            children: [
++              FormFieldBlock(
++                label: l10n.remoteDshToken,
++                helper: localizedText('可留空：端点不校验令牌时', 'Optional: leave blank when the endpoint asks for none'),
++                child: TextField(
++                  controller: _token,
++                  obscureText: _obscure,
++                  obscuringCharacter: '•',
++                  autocorrect: false,
++                  enableSuggestions: false,
++                  enableIMEPersonalizedLearning: false,
++                  keyboardType: TextInputType.visiblePassword,
++                  style: mono,
++                  decoration: InputDecoration(
++                    suffixIcon: IconButton(
++                      tooltip: _obscure ? l10n.remoteShow : l10n.commonHide,
++                      icon: Icon(_obscure ? AppIcons.showSecret : AppIcons.hideSecret, size: 20),
++                      onPressed: () => setState(() => _obscure = !_obscure),
++                    ),
++                  ),
++                ),
++              ),
++            ],
++          ),
++      ],
 +    );
 +  }
 +}
 +
 +/// The endpoint's certificate, as seen on first contact, with the one decision
-+/// that makes it usable: trust it enough to save this host.
++/// that makes it usable: trust it enough to pair with (or save) this host.
 +class _TrustCard extends StatelessWidget {
 +  const _TrustCard({required this.certificate, required this.busy, required this.onTrust, required this.onCancel});
 +
