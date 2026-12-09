@@ -1040,7 +1040,7 @@ index d33973b..646aad7 100644
  /// The signed-in account's hosts (the account itself is [_AccountCard]).
 diff --git a/app/lib/ui/remote/url_host_page.dart b/app/lib/ui/remote/url_host_page.dart
 new file mode 100644
-index 0000000..ae17030
+index 0000000..06472c9
 --- /dev/null
 +++ b/app/lib/ui/remote/url_host_page.dart
 @@ -0,0 +1,424 @@
@@ -1168,8 +1168,8 @@ index 0000000..ae17030
 +    } else if (uri == null || !uri.hasScheme || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
 +      error = context.l10n.remoteErrInvalidServer;
 +    }
-+    if (error != null) {
-+      setState(() => _urlError = error);
++    if (error != null || uri == null) {
++      setState(() => _urlError = error ?? context.l10n.remoteErrInvalidServer);
 +      return null;
 +    }
 +    setState(() => _urlError = null);
