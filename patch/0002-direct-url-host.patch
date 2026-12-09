@@ -2299,7 +2299,7 @@ index 1aafa1e..da9b996 100644
      final first = parts.first;
      final eq = first.indexOf('=');
 diff --git a/packages/dsh_client/lib/src/session_api.dart b/packages/dsh_client/lib/src/session_api.dart
-index b9d8896..794b01f 100644
+index b9d8896..cdf4163 100644
 --- a/packages/dsh_client/lib/src/session_api.dart
 +++ b/packages/dsh_client/lib/src/session_api.dart
 @@ -745,9 +745,25 @@ class DshClient {
@@ -2312,13 +2312,13 @@ index b9d8896..794b01f 100644
  
 +  /// Names the catalog endpoint by Host generation: this client targets
 +  /// `session/modelCatalog`, and newer Hosts moved it to
-+  /// `modelController/catalog`, where the old name answers 404.
++  /// `models/catalog`, where the old name answers 404.
 +  Future<Object?> _modelCatalog() async {
 +    try {
 +      return await rpc.call('session/modelCatalog').timeout(_catalogTimeout);
 +    } on DshHttpException catch (error) {
 +      if (error.statusCode != 404) rethrow;
-+      return rpc.call('modelController/catalog').timeout(_catalogTimeout);
++      return rpc.call('models/catalog').timeout(_catalogTimeout);
 +    }
 +  }
 +
