@@ -17,16 +17,10 @@ index 40d19e7..46049f0 100644
    /// UI text in the app language. Falls back to [appL10n] where the tree has
    /// no L10n delegate (bare MaterialApps in tests).
 diff --git a/app/lib/main.dart b/app/lib/main.dart
-index b1902f2..12f5b85 100644
+index b1902f2..7269e89 100644
 --- a/app/lib/main.dart
 +++ b/app/lib/main.dart
-@@ -1,4 +1,5 @@
- import 'dart:async';
-+import 'dart:io' show HttpOverrides;
- import 'dart:ui';
- 
- import 'package:flutter/material.dart';
-@@ -13,6 +14,7 @@ import 'launch/launch_state.dart';
+@@ -13,6 +13,7 @@ import 'launch/launch_state.dart';
  import 'links/page_links.dart' show registerPageLink, tavernPageLink;
  import 'runtime/local_paths.dart';
  import 'state/locale_state.dart';
@@ -34,25 +28,30 @@ index b1902f2..12f5b85 100644
  import 'ui/common/third_party_licenses.dart';
  import 'ui/fx/metal/metal_shader.dart';
  import 'ui/fx/waves/distortion_wave.dart';
-@@ -41,6 +43,12 @@ Future<void> _startApp() async {
-   // through AnnotatedRegion(dshSystemOverlay(...)).
-   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-   SystemChrome.setSystemUIOverlayStyle(dshSystemOverlay(PlatformDispatcher.instance.platformBrightness));
+@@ -28,7 +29,16 @@ Future<void> _startApp() async {
+   appErrorCapture.install();
+   // The first frame is already in the chosen language (设置 → 语言), and is the launch
+   // window's own picture (启动画面, lib/launch/launch_state.dart).
+-  await Future.wait([AppLanguageController.load(), LaunchController.begin(), LocalPaths.load()]);
 +  // Direct (url) hosts are usually self-signed LAN endpoints, so the
-+  // certificates a person trusted once come back from secure storage before
-+  // the first connection, and every HttpClient (DshConnection makes its own)
-+  // goes through the trust check. See state/remote_trust.dart.
-+  await RemoteTrust.instance.load();
-+  HttpOverrides.global = TrustingHttpOverrides();
-   runApp(const ProviderScope(child: DshApp()));
-   _scheduleDeferredWarmup();
- }
++  // certificates a person trusted once come back from secure storage before the
++  // first connection; each connection then builds its own HttpClient through
++  // RemoteTrust.createClient() (state/remote_trust.dart).
++  await Future.wait([
++    AppLanguageController.load(),
++    LaunchController.begin(),
++    LocalPaths.load(),
++    RemoteTrust.instance.load(),
++  ]);
+   // MIT / OFL notices must ship with the APK, not just the sources.
+   // 声音与触感: the stored choices and the launch sound first; the remaining 16 WAVs
+   // and shader warmups defer until after the first frame / launch settles.
 diff --git a/app/lib/remote/url/pairing_client.dart b/app/lib/remote/url/pairing_client.dart
 new file mode 100644
-index 0000000..0ecab82
+index 0000000..f1c7624
 --- /dev/null
 +++ b/app/lib/remote/url/pairing_client.dart
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,203 @@
 +// DSH 匿名配对(device pairing)的客户端:手机在网页版登录页上看到的就是这套流程。
 +//
 +// 三条公开 POST 路由都相对应用目录解析(`https://host:port/` → `pairing/request`),
@@ -63,14 +62,16 @@ index 0000000..0ecab82
 +//   pairing/cancel  → 200 撤销这次申请
 +// 已登录的电脑在 设置 → 远程连接 里核对配对码并批准,之后这次 status 就变 completed。
 +//
-+// 用 HttpClient 而不是 package:http:要读 Set-Cookie,而且 main.dart 装的
-+// TrustingHttpOverrides 让 `HttpClient()` 就能连自签的局域网端点。
++// 用 HttpClient 而不是 package:http:要读 Set-Cookie;客户端由
++// RemoteTrust.createClient() 建,才能连自签的局域网端点。
 +
 +import 'dart:convert';
 +import 'dart:io';
 +import 'dart:math' as math;
 +
-+import 'package:dsh_client/dsh_client.dart' show DshCookie;
++import 'package:dsh_client/dsh_client.dart' show DshConnection, DshCookie, uuidV4;
++
++import '../../state/remote_trust.dart';
 +
 +/// 一次配对申请的身份:uuid v4 + 32 字节随机 secret(base64url,无 padding)。
 +///
@@ -81,11 +82,8 @@ index 0000000..0ecab82
 +
 +  factory PairingCredential.generate([math.Random? random]) {
 +    final r = random ?? math.Random.secure();
-+    final uuid = List<int>.generate(16, (_) => r.nextInt(256));
-+    uuid[6] = (uuid[6] & 0x0f) | 0x40; // RFC 4122 version 4
-+    uuid[8] = (uuid[8] & 0x3f) | 0x80; // RFC 4122 variant
 +    final secret = base64Url.encode(List<int>.generate(32, (_) => r.nextInt(256))).replaceAll('=', '');
-+    return PairingCredential(id: _uuidText(uuid), secret: secret);
++    return PairingCredential(id: uuidV4(), secret: secret);
 +  }
 +
 +  final String id;
@@ -198,7 +196,7 @@ index 0000000..0ecab82
 +    PairingCredential credential,
 +  ) async {
 +    final payload = utf8.encode(jsonEncode(credential.toJson()));
-+    final client = HttpClient()..connectionTimeout = timeout;
++    final client = RemoteTrust.instance.createClient()..connectionTimeout = timeout;
 +    try {
 +      final request = await client.postUrl(_endpoint(base, operation)).timeout(timeout);
 +      request.followRedirects = false;
@@ -228,48 +226,13 @@ index 0000000..0ecab82
 +
 +  /// 名字以 `dsh-auth-` 开头的那条 `Set-Cookie` 就是登录凭据。
 +  static DshCookie? _cookieFrom(Uri base, List<String> setCookies) {
++    final authority = DshConnection.authorityOf(base);
 +    for (final raw in setCookies) {
-+      final cookie = _parseSetCookie(raw, _authorityOf(base));
++      final cookie = DshConnection.parseSetCookie(raw, authority);
 +      if (cookie != null && cookie.name.startsWith('dsh-auth-')) return cookie;
 +    }
 +    return null;
 +  }
-+}
-+
-+/// `host:port`,没有写端口时按 scheme 补 80/443。
-+String _authorityOf(Uri base) {
-+  final host = base.host.contains(':') ? '[${base.host}]' : base.host;
-+  final port = base.hasPort ? base.port : (base.scheme == 'https' ? 443 : 80);
-+  return '$host:$port';
-+}
-+
-+/// 一条 `Set-Cookie`:值取到第一个 `;` 为止;`Max-Age`/`Expires` 能读出来就填
-+/// [DshCookie.expiresAt],读不出来就留空(凭据照样能用)。
-+DshCookie? _parseSetCookie(String raw, String authority) {
-+  final parts = raw.split(';');
-+  final first = parts.first;
-+  final eq = first.indexOf('=');
-+  if (eq <= 0) return null;
-+  final name = first.substring(0, eq).trim();
-+  final value = first.substring(eq + 1).trim();
-+  DateTime? expiresAt;
-+  for (final attribute in parts.skip(1)) {
-+    final at = attribute.indexOf('=');
-+    final key = (at < 0 ? attribute : attribute.substring(0, at)).trim().toLowerCase();
-+    final attributeValue = at < 0 ? '' : attribute.substring(at + 1).trim();
-+    if (key == 'max-age') {
-+      final seconds = int.tryParse(attributeValue);
-+      if (seconds != null) expiresAt = DateTime.now().add(Duration(seconds: seconds));
-+    } else if (key == 'expires' && expiresAt == null) {
-+      try {
-+        expiresAt = HttpDate.parse(attributeValue);
-+      } on Object {
-+        // 读不出来的过期时间只影响「什么时候重新配对」,不影响这次登录。
-+      }
-+    }
-+  }
-+  if (name.isEmpty || value.isEmpty) return null;
-+  return DshCookie(name: name, value: value, authority: authority, expiresAt: expiresAt);
 +}
 +
 +PairingOutcome? _outcomeOf(Object? status) => switch (status) {
@@ -292,19 +255,12 @@ index 0000000..0ecab82
 +    return null;
 +  }
 +}
-+
-+/// `8-4-4-4-12` 的十六进制 uuid。
-+String _uuidText(List<int> bytes) {
-+  final hex = [for (final byte in bytes) byte.toRadixString(16).padLeft(2, '0')].join();
-+  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-'
-+      '${hex.substring(16, 20)}-${hex.substring(20)}';
-+}
 diff --git a/app/lib/remote/url/url_host_config.dart b/app/lib/remote/url/url_host_config.dart
 new file mode 100644
-index 0000000..10e5b3b
+index 0000000..533680f
 --- /dev/null
 +++ b/app/lib/remote/url/url_host_config.dart
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,94 @@
 +import 'dart:convert';
 +import 'dart:math' as math;
 +
@@ -333,9 +289,6 @@ index 0000000..10e5b3b
 +  /// Fields that require a new connection when they change (a rename does
 +  /// not). The token is not here: it is read on every connect.
 +  String get connectionKey => url;
-+
-+  UrlHostConfig copyWith({String? name, String? url}) =>
-+      UrlHostConfig(id: id, name: name ?? this.name, url: url ?? this.url);
 +
 +  Map<String, Object?> toJson() => {'id': id, 'name': name, 'url': url};
 +
@@ -403,7 +356,7 @@ index 0000000..10e5b3b
 +  }
 +}
 diff --git a/app/lib/state/connection_state.dart b/app/lib/state/connection_state.dart
-index 04d52cd..ce8387e 100644
+index 04d52cd..712a6a9 100644
 --- a/app/lib/state/connection_state.dart
 +++ b/app/lib/state/connection_state.dart
 @@ -1,5 +1,6 @@
@@ -413,7 +366,15 @@ index 04d52cd..ce8387e 100644
  
  import 'package:dsh_client/dsh_client.dart';
  import 'package:flutter_riverpod/flutter_riverpod.dart';
-@@ -199,12 +200,148 @@ final sshLinkFactoryProvider = Provider<SshLinkFactory>(
+@@ -19,6 +20,7 @@ import 'hosts_state.dart';
+ import 'permission_default_repair.dart';
+ import 'provider_backend.dart';
+ import 'provider_keys.dart';
++import 'remote_trust.dart';
+ import 'settings_state.dart';
+ 
+ /// A connected DSH host: the on-device engine, an SSH host or a relay device.
+@@ -199,12 +201,156 @@ final sshLinkFactoryProvider = Provider<SshLinkFactory>(
    },
  );
  
@@ -514,11 +475,19 @@ index 04d52cd..ce8387e 100644
 +  /// request, the first call decides (it works when the endpoint asks for
 +  /// nothing, and fails with the endpoint's own answer when it does).
 +  Future<DshClient> _open(Uri baseUri, String token, DshCookie? cookie) async {
-+    if (cookie != null) {
-+      return DshClient.connect(baseUri: baseUri, cookie: cookie, backgroundLists: true, startMux: false);
-+    }
-+    if (token.isEmpty) return DshClient(DshConnection(baseUri), backgroundLists: true);
-+    return DshClient.connect(baseUri: baseUri, token: token, backgroundLists: true, startMux: false);
++    // The connection takes clients of its own from the trust store instead of
++    // relying on a process-wide HttpOverrides: `httpClient` for its calls,
++    // `clientFactory` for the bounded reads (images, files) that open one.
++    final http = RemoteTrust.instance.createClient();
++    ref.onDispose(() => http.close(force: true));
++    final connection = DshConnection(
++      baseUri,
++      httpClient: http,
++      clientFactory: RemoteTrust.instance.createClient,
++      cookie: cookie,
++    );
++    if (cookie == null && token.isNotEmpty) await connection.login(token);
++    return DshClient(connection, backgroundLists: true);
 +  }
 +}
 +
@@ -562,7 +531,7 @@ index 04d52cd..ce8387e 100644
      case HostKind.ssh:
        // Reconnect only for changes that matter to the session (not a rename
        // or a freshly pinned key).
-@@ -286,6 +423,16 @@ void _observeRemoteLink(Ref ref, HostLink link, HostKind kind) {
+@@ -286,6 +432,16 @@ void _observeRemoteLink(Ref ref, HostLink link, HostKind kind) {
  
  /// Status of a host's link for the UI (idle for 本机).
  final hostLinkStatusProvider = StreamProvider.autoDispose.family<HostLinkStatus, HostRef>((ref, host) {
@@ -579,7 +548,7 @@ index 04d52cd..ce8387e 100644
    final link = ref.watch(hostLinkProvider(host));
    if (link == null) return Stream.value(HostLinkStatus.idle);
    return Stream.multi((controller) {
-@@ -303,6 +450,7 @@ final hostNameProvider = Provider.autoDispose.family<String?, HostRef>((ref, hos
+@@ -303,6 +459,7 @@ final hostNameProvider = Provider.autoDispose.family<String?, HostRef>((ref, hos
      HostKind.local => appL10n.commonThisPhone,
      HostKind.ssh => ref.watch(hostsProvider.select((s) => s.sshById(host.id)?.name)),
      HostKind.relay => ref.watch(relayAccountProvider.select((a) => a.value?.hostById(host.id)?.name)) ?? host.name,
@@ -587,7 +556,7 @@ index 04d52cd..ce8387e 100644
    };
  });
  
-@@ -370,6 +518,11 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
+@@ -370,6 +527,11 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
        unawaited(ref.read(hostsProvider.notifier).ready);
        return;
      }
@@ -599,7 +568,7 @@ index 04d52cd..ce8387e 100644
      final link = ref.read(hostLinkProvider(host));
      if (link == null) return;
      final phase = link.status.phase;
-@@ -608,5 +761,11 @@ AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
+@@ -608,5 +770,11 @@ AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
        return ref.watch(remoteConnectionProvider(host));
      case HostKind.relay:
        return ref.watch(remoteConnectionProvider(host));
@@ -895,10 +864,10 @@ index 64b54bf..cee0031 100644
  });
 diff --git a/app/lib/state/remote_trust.dart b/app/lib/state/remote_trust.dart
 new file mode 100644
-index 0000000..3e11c52
+index 0000000..c7ae844
 --- /dev/null
 +++ b/app/lib/state/remote_trust.dart
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,137 @@
 +// 证书信任:这个补丁加进来的直连主机多半是自签的局域网端点,平台信任库不认识它。
 +// 不在包里钉死任何 CA,而是第一次连到陌生证书时把指纹摆给人看,由人点一次
 +// 「信任并连接」;信任过的证书存进系统加密存储,之后照常校验。
@@ -917,29 +886,20 @@ index 0000000..3e11c52
 +@immutable
 +class UntrustedCertificate {
 +  const UntrustedCertificate({
-+    required this.host,
-+    required this.port,
 +    required this.pem,
-+    required this.subject,
 +    required this.issuer,
 +    required this.validUntil,
 +    required this.sha1,
 +  });
 +
-+  final String host;
-+  final int port;
-+
 +  /// 整份 PEM,作为信任锚存下来([RemoteTrust.trust])。
 +  final String pem;
 +
-+  final String subject;
 +  final String issuer;
 +  final DateTime validUntil;
 +
 +  /// 给人核对的指纹(大写十六进制)。
 +  final String sha1;
-+
-+  String get authority => '$host:$port';
 +}
 +
 +/// 信任过哪些证书、以及最近一次被拒的是哪一枚。
@@ -955,12 +915,31 @@ index 0000000..3e11c52
 +  final Set<String> _trusted = <String>{};
 +
 +  /// 最近一次握手被拒的证书;null 表示没有待确认的证书。
-+  final ValueNotifier<UntrustedCertificate?> rejected = ValueNotifier<UntrustedCertificate?>(null);
++  UntrustedCertificate? lastRejected;
 +
 +  /// 所有 `HttpClient` 都应该用这个上下文:平台根证书 + 人点过信任的那些。
 +  SecurityContext get context => _context;
 +
 +  bool isTrusted(X509Certificate certificate) => _trusted.contains(certificate.pem);
++
++  /// 一条按这份信任表校验证书的客户端;每个连接自己建一个。
++  HttpClient createClient() {
++    final client = HttpClient(context: context)
++      ..connectionTimeout = const Duration(seconds: 10)
++      ..idleTimeout = const Duration(seconds: 15)
++      ..autoUncompress = true;
++    client.badCertificateCallback = (certificate, host, port) {
++      if (isTrusted(certificate)) return true;
++      lastRejected = UntrustedCertificate(
++        pem: certificate.pem,
++        issuer: certificate.issuer,
++        validUntil: certificate.endValidity,
++        sha1: _hex(certificate.sha1),
++      );
++      return false;
++    };
++    return client;
++  }
 +
 +  /// 读回上次信任过的证书;失败就当没有(下次连接再问一次)。
 +  Future<void> load() async {
@@ -980,7 +959,7 @@ index 0000000..3e11c52
 +  /// 信任 [certificate] 并持久化。写失败本次仍然生效。
 +  Future<void> trust(UntrustedCertificate certificate) async {
 +    _remember(certificate.pem);
-+    rejected.value = null;
++    lastRejected = null;
 +    try {
 +      await _storage.write(key: _storageKey, value: jsonEncode(_trusted.toList()));
 +    } catch (_) {
@@ -988,26 +967,18 @@ index 0000000..3e11c52
 +    }
 +  }
 +
-+  /// 忘掉所有信任过的证书。
-+  Future<void> forgetAll() async {
-+    _trusted.clear();
-+    rejected.value = null;
-+    try {
-+      await _storage.write(key: _storageKey, value: null);
-+    } catch (_) {
-+      // 同上。
-+    }
-+  }
-+
 +  /// 拨一次 [baseUri],只为了看证书能不能过。
 +  ///
-+  /// 返回 false 表示握手指纹不认识,`rejected` 里是那枚证书;其它失败(主机没开、
++  /// 返回 false 表示握手指纹不认识,`lastRejected` 里是那枚证书;其它失败(主机没开、
 +  /// DNS、超时)返回 true —— 那是连接的问题,交给连接层报错,不该在这里拦人。
 +  Future<bool> probe(Uri baseUri, {Duration timeout = const Duration(seconds: 8)}) async {
-+    rejected.value = null;
-+    final client = HttpClient()..connectionTimeout = timeout;
++    lastRejected = null;
++    // 明文端点没有证书要核对,不必发一次请求。
++    if (baseUri.scheme == 'http') return true;
++    final client = createClient()..connectionTimeout = timeout;
 +    try {
 +      final request = await client.getUrl(baseUri).timeout(timeout);
++      request.followRedirects = false;
 +      final response = await request.close().timeout(timeout);
 +      await response.drain<void>().timeout(timeout);
 +      return true;
@@ -1028,32 +999,6 @@ index 0000000..3e11c52
 +      // 坏 PEM:不再信任它,下次连接重新问。
 +      _trusted.remove(pem);
 +    }
-+  }
-+}
-+
-+/// 把 [RemoteTrust] 装进每个 `HttpClient`:认识就放行,不认识就记下来并拒绝。
-+///
-+/// 必须是全局 override —— `DshConnection` 自己 new `HttpClient`,连接层拿不到
-+/// 注入点,而所有 `HttpClient()` 都经 `HttpOverrides.current` 取上下文。
-+class TrustingHttpOverrides extends HttpOverrides {
-+  @override
-+  HttpClient createHttpClient(SecurityContext? context) {
-+    final trust = RemoteTrust.instance;
-+    final client = super.createHttpClient(trust.context);
-+    client.badCertificateCallback = (certificate, host, port) {
-+      if (trust.isTrusted(certificate)) return true;
-+      trust.rejected.value = UntrustedCertificate(
-+        host: host,
-+        port: port,
-+        pem: certificate.pem,
-+        subject: certificate.subject,
-+        issuer: certificate.issuer,
-+        validUntil: certificate.endValidity,
-+        sha1: _hex(certificate.sha1),
-+      );
-+      return false;
-+    };
-+    return client;
 +  }
 +}
 +
@@ -1111,7 +1056,7 @@ index 5c1e772..2fa704d 100644
 +  HostKind.url => 4,
  };
 diff --git a/app/lib/ui/remote/host_switcher.dart b/app/lib/ui/remote/host_switcher.dart
-index 72a38f6..e9ff5fb 100644
+index 72a38f6..05c6347 100644
 --- a/app/lib/ui/remote/host_switcher.dart
 +++ b/app/lib/ui/remote/host_switcher.dart
 @@ -85,6 +85,7 @@ class HostSheet extends ConsumerWidget {
@@ -1122,7 +1067,17 @@ index 72a38f6..e9ff5fb 100644
      final account = ref.watch(relayAccountProvider).value;
      final relayHosts = account?.signedIn == true ? account!.hosts : const <RelayHost>[];
  
-@@ -149,6 +150,14 @@ class HostSheet extends ConsumerWidget {
+@@ -109,6 +110,9 @@ class HostSheet extends ConsumerWidget {
+       unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => const LocalInstallPage(useWhenDone: true))));
+     }
+ 
++    // Nothing saved yet: the same entry point, worded as the first step.
++    final noHosts = ssh.isEmpty && direct.isEmpty && relayHosts.isEmpty;
++
+     return SafeArea(
+       top: false,
+       child: ConstrainedBox(
+@@ -149,6 +153,14 @@ class HostSheet extends ConsumerWidget {
                        relay: h,
                        onTap: () => pick(HostRef.relay(h.id, name: h.name)),
                      ),
@@ -1137,19 +1092,17 @@ index 72a38f6..e9ff5fb 100644
                  ],
                ),
                if (relayHosts.length > 1)
-@@ -174,10 +183,12 @@ class HostSheet extends ConsumerWidget {
+@@ -174,10 +186,10 @@ class HostSheet extends ConsumerWidget {
                      },
                    ),
                    SettingsTile(
 -                    icon: ssh.isEmpty && relayHosts.isEmpty ? AppIcons.add : AppIcons.configure,
-+                    icon: ssh.isEmpty && direct.isEmpty && relayHosts.isEmpty ? AppIcons.add : AppIcons.configure,
++                    icon: noHosts ? AppIcons.add : AppIcons.configure,
                      tinted: false,
 -                    title: ssh.isEmpty && relayHosts.isEmpty ? l10n.remoteConnectComputer : l10n.remoteManageHosts,
 -                    subtitle: ssh.isEmpty && relayHosts.isEmpty ? l10n.remoteConnectionMethods : null,
-+                    title: ssh.isEmpty && direct.isEmpty && relayHosts.isEmpty
-+                        ? l10n.remoteConnectComputer
-+                        : l10n.remoteManageHosts,
-+                    subtitle: ssh.isEmpty && direct.isEmpty && relayHosts.isEmpty ? l10n.remoteConnectionMethods : null,
++                    title: noHosts ? l10n.remoteConnectComputer : l10n.remoteManageHosts,
++                    subtitle: noHosts ? l10n.remoteConnectionMethods : null,
                      onTap: () {
                        Navigator.of(context).pop();
                        onManage();
@@ -1337,10 +1290,10 @@ index d33973b..646aad7 100644
  /// The signed-in account's hosts (the account itself is [_AccountCard]).
 diff --git a/app/lib/ui/remote/url_host_page.dart b/app/lib/ui/remote/url_host_page.dart
 new file mode 100644
-index 0000000..6b37a81
+index 0000000..81f0241
 --- /dev/null
 +++ b/app/lib/ui/remote/url_host_page.dart
-@@ -0,0 +1,849 @@
+@@ -0,0 +1,875 @@
 +import 'dart:async';
 +import 'dart:convert';
 +
@@ -1441,12 +1394,23 @@ index 0000000..6b37a81
 +  late String _clean;
 +  late final Listenable _edits = Listenable.merge([_name, _url, _token]);
 +
++  /// What the live connection was opened with; a save rebuilds it only when one
++  /// of these changed (a rename does not: `connectionKey` ignores the name).
++  late final String _loadedUrl;
++  String _loadedToken = '';
++  String? _loadedCookie;
++
++  /// A certificate was trusted during this visit: the connection that failed on
++  /// it has to be rebuilt even when the address itself did not change.
++  bool _trustedCert = false;
++
 +  String _signature() => '${_name.text}\u0000${_url.text}\u0000${_token.text}';
 +
 +  @override
 +  void initState() {
 +    super.initState();
 +    _clean = _signature();
++    _loadedUrl = widget.existing?.url ?? '';
 +    if (_editing) unawaited(_loadSecrets());
 +  }
 +
@@ -1471,6 +1435,8 @@ index 0000000..6b37a81
 +    setState(() {
 +      _secretsLoaded = true;
 +      _cookie = secrets.cookie;
++      _loadedCookie = secrets.cookie;
++      _loadedToken = (secrets.token ?? '').trim();
 +      // Text edits (including paste and an explicit clear) win over a late
 +      // storage read. Selection-only changes still allow the initial load.
 +      if (!edited) _token.text = secrets.token ?? '';
@@ -1501,8 +1467,13 @@ index 0000000..6b37a81
 +    final query = {...uri.queryParameters}..remove('token');
 +    final path = uri.path.isEmpty ? '/' : uri.path;
 +    final port = uri.hasPort ? uri.port : null;
-+    if (query.isEmpty) return Uri(scheme: uri.scheme, host: uri.host, port: port, path: path);
-+    return Uri(scheme: uri.scheme, host: uri.host, port: port, path: path, queryParameters: query);
++    return Uri(
++      scheme: uri.scheme,
++      host: uri.host,
++      port: port,
++      path: path,
++      queryParameters: query.isEmpty ? null : query,
++    );
 +  }
 +
 +  /// The config as typed; null (with [_urlError] set) when it isn't a usable
@@ -1548,7 +1519,7 @@ index 0000000..6b37a81
 +      // no request is made (the card asks, and _trustPending continues).
 +      if (!await RemoteTrust.instance.probe(Uri.parse(config.url))) {
 +        if (!mounted) return;
-+        final certificate = RemoteTrust.instance.rejected.value;
++        final certificate = RemoteTrust.instance.lastRejected;
 +        final message = context.l10n.remoteErrFingerprintUntrusted;
 +        setState(() {
 +          _pendingCert = certificate;
@@ -1707,7 +1678,7 @@ index 0000000..6b37a81
 +      return;
 +    }
 +    _cookie = stored;
-+    ref.invalidate(urlConnectionProvider(HostRef.url(_id)));
++    _reconnectIfNeeded(config, token: '', cookie: stored);
 +    Navigator.of(context).pop(config);
 +  }
 +
@@ -1757,7 +1728,7 @@ index 0000000..6b37a81
 +        return;
 +      }
 +      if (!mounted) return;
-+      final certificate = RemoteTrust.instance.rejected.value;
++      final certificate = RemoteTrust.instance.lastRejected;
 +      final message = context.l10n.remoteErrFingerprintUntrusted;
 +      setState(() {
 +        _pendingCert = certificate;
@@ -1777,7 +1748,10 @@ index 0000000..6b37a81
 +    try {
 +      await RemoteTrust.instance.trust(certificate);
 +      if (!mounted) return;
-+      setState(() => _pendingCert = null);
++      setState(() {
++        _pendingCert = null;
++        _trustedCert = true;
++      });
 +      if (_trustThenPair) {
 +        await _requestPairing(config);
 +      } else {
@@ -1793,19 +1767,24 @@ index 0000000..6b37a81
 +    // A typed token is the sign-in to use from here on: the cookie wins over a
 +    // token in the connection, so the old pairing credential has to go.
 +    if (token.isNotEmpty) _cookie = null;
++    final cookie = _cookie;
 +    final saved = await ref.read(hostsProvider.notifier).saveUrl(
 +      config,
-+      secrets: UrlHostSecrets(token: token, cookie: _cookie),
++      secrets: UrlHostSecrets(token: token, cookie: cookie),
 +    );
 +    if (!mounted) return;
 +    if (!saved) {
 +      setState(() => _formError = context.l10n.commonSaveFailed);
 +      return;
 +    }
-+    // A saved endpoint connects again: a certificate trusted just now is not
-+    // part of the config, so nothing else would rebuild a failed connection.
-+    ref.invalidate(urlConnectionProvider(HostRef.url(_id)));
++    _reconnectIfNeeded(config, token: token, cookie: cookie);
 +    Navigator.of(context).pop(config);
++  }
++
++  /// Rebuilds the live connection only when what it was opened with changed.
++  void _reconnectIfNeeded(UrlHostConfig config, {required String token, required String? cookie}) {
++    final changed = _trustedCert || config.url != _loadedUrl || token != _loadedToken || cookie != _loadedCookie;
++    if (changed) ref.invalidate(urlConnectionProvider(HostRef.url(_id)));
 +  }
 +
 +  Future<void> _delete() async {
@@ -2206,3 +2185,98 @@ index bcdee2e..29d1e4b 100644
    }
  });
  
+diff --git a/packages/dsh_client/lib/dsh_client.dart b/packages/dsh_client/lib/dsh_client.dart
+index 96910cc..68dd7c2 100644
+--- a/packages/dsh_client/lib/dsh_client.dart
++++ b/packages/dsh_client/lib/dsh_client.dart
+@@ -37,6 +37,7 @@ export 'src/editors_api.dart';
+ export 'src/errors.dart';
+ export 'src/features_api.dart';
+ export 'src/files_api.dart';
++export 'src/json.dart' show uuidV4;
+ export 'src/media_meta.dart';
+ export 'src/goals_api.dart';
+ export 'src/messages_api.dart';
+diff --git a/packages/dsh_client/lib/src/connection.dart b/packages/dsh_client/lib/src/connection.dart
+index 1aafa1e..da9b996 100644
+--- a/packages/dsh_client/lib/src/connection.dart
++++ b/packages/dsh_client/lib/src/connection.dart
+@@ -205,12 +205,14 @@ class DshConnection {
+     this.hostHeader,
+     this.cookie,
+     HttpClient? httpClient,
++    HttpClient Function()? clientFactory,
+     this.connectTimeout = const Duration(seconds: 10),
+     this.requestTimeout = const Duration(seconds: 120),
+     DshTracer? tracer,
+   }) : baseUri = _normalizeBase(baseUri),
+        _http = httpClient ?? HttpClient(),
+        _ownsClient = httpClient == null,
++       _clientFactory = clientFactory,
+        _usesDefaultHttp = httpClient == null && HttpOverrides.current == null,
+        _tracer = tracer {
+     if (_ownsClient) {
+@@ -274,10 +276,12 @@ class DshConnection {
+ 
+   final HttpClient _http;
+   final bool _ownsClient;
++  /// How bounded reads open their own client; null for the platform default.
++  final HttpClient Function()? _clientFactory;
+   final bool _usesDefaultHttp;
+ 
+   /// Authority the Host sees, which is also what the cookie is bound to.
+-  String get authority => hostHeader ?? _authorityOf(baseUri);
++  String get authority => hostHeader ?? authorityOf(baseUri);
+ 
+   bool get hasCookie => cookie != null;
+ 
+@@ -303,8 +307,8 @@ class DshConnection {
+       if (!uri.path.startsWith('${baseUri.path}/api/')) return null;
+     } else {
+       if (uri.scheme != baseUri.scheme) return null;
+-      final named = _authorityOf(uri);
+-      if (named != authority && named != _authorityOf(baseUri)) return null;
++      final named = authorityOf(uri);
++      if (named != authority && named != authorityOf(baseUri)) return null;
+     }
+     if (!uri.path.startsWith('${baseUri.path}/')) return null;
+     return baseUri.replace(path: uri.path, query: uri.hasQuery ? uri.query : null);
+@@ -334,7 +338,7 @@ class DshConnection {
+       throw DshHttpException(response.statusCode, 'unexpected login response', body: response.text);
+     }
+     final minted = response.setCookies
+-        .map((raw) => _parseSetCookie(raw, authority))
++        .map((raw) => parseSetCookie(raw, authority))
+         .whereType<DshCookie>()
+         .where((c) => c.name.startsWith('dsh-auth-'))
+         .firstOrNull;
+@@ -488,7 +492,9 @@ class DshConnection {
+   }) async {
+     if (maxBytes < 1) throw ArgumentError.value(maxBytes, 'maxBytes');
+     if (abort?.isAborted == true) throw const DshClosedException('HTTP request cancelled');
+-    final http = HttpClient()
++    // Bounded reads open a client of their own (one deadline, closed after);
++    // an injected factory keeps them on the same trust settings as `_http`.
++    final http = (_clientFactory?.call() ?? HttpClient())
+       ..connectionTimeout = connectTimeout
+       ..autoUncompress = autoUncompress;
+     final unsubscribe = abort?._listen(() => http.close(force: true));
+@@ -728,13 +734,16 @@ class DshConnection {
+     return Uri(scheme: uri.scheme, host: uri.host, port: uri.port, path: path);
+   }
+ 
+-  static String _authorityOf(Uri uri) {
++  /// The `host:port` authority [uri] names, without the default port.
++  static String authorityOf(Uri uri) {
+     final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+     final defaultPort = uri.scheme == 'https' ? 443 : 80;
+     return uri.port == defaultPort ? host : '$host:${uri.port}';
+   }
+ 
+-  static DshCookie? _parseSetCookie(String raw, String authority) {
++  /// One `Set-Cookie` header (value up to the first `;`) as a [DshCookie]
++  /// bound to [authority]; `null` when the header carries no name=value pair.
++  static DshCookie? parseSetCookie(String raw, String authority) {
+     final parts = raw.split(';');
+     final first = parts.first;
+     final eq = first.indexOf('=');
