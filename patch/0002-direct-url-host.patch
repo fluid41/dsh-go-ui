@@ -2286,3 +2286,28 @@ index 1aafa1e..da9b996 100644
      final parts = raw.split(';');
      final first = parts.first;
      final eq = first.indexOf('=');
+diff --git a/packages/dsh_client/lib/src/session_api.dart b/packages/dsh_client/lib/src/session_api.dart
+index b9d8896..4d9b7f2 100644
+--- a/packages/dsh_client/lib/src/session_api.dart
++++ b/packages/dsh_client/lib/src/session_api.dart
+@@ -745,7 +745,19 @@ class DshClient {
+   Future<ModelCatalog> listModels() async {
+     final read = tryBackgroundListRead(BackgroundListKind.models);
+     if (read != null) return (await read) as ModelCatalog;
+-    return ModelCatalog.fromJson(await rpc.call('session/modelCatalog'));
++    return ModelCatalog.fromJson(await _modelCatalog());
++  }
++
++  /// Names the catalog endpoint by Host generation: this client targets
++  /// `session/modelCatalog`, and newer Hosts moved it to
++  /// `modelController/catalog`, where the old name answers 404.
++  Future<Object?> _modelCatalog() async {
++    try {
++      return await rpc.call('session/modelCatalog');
++    } on DshHttpException catch (error) {
++      if (error.statusCode != 404) rethrow;
++      return rpc.call('modelController/catalog');
++    }
+   }
+ 
+   /// Switch this session's model, retaining the selection-only API.
